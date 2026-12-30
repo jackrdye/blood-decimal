@@ -1,40 +1,25 @@
 # `blood-decimal`
 
+**A pure, deterministic, zero-capability (`caps: []`), zero-float 96-bit signed fixed-point Decimal library for [Blood](https://github.com/anomalyco/blood) — Blood's counterpart to `rust_decimal`.**
+
 > **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Provides exact 96-bit signed base-10 fixed-point arithmetic, strict parsing/formatting, and 6-mode single-rounding semantics; do **not** deploy into regulated or high-value production financial systems without an independent audit.
 
-**`blood-decimal`** is a pure, deterministic, zero-capability (`caps: []`) **96-bit signed fixed-point Decimal** library written in [Blood](https://github.com/anomalyco/blood) — Blood's counterpart to `rust_decimal`.
+Declares **`caps: []`** in `package.blood`, uses **zero production `needs { ... }` host services**, and performs **zero IEEE-754 floating-point operations**.
 
-The package declares **`caps: []`** in `package.blood`, uses **zero production `needs { ... }` host services**, and performs **zero IEEE-754 floating-point operations** — every addition, subtraction, 192-bit multiplication, long division, remainder, comparison, scale adjustment, parse, and format runs on exact multi-limb integer arithmetic with explicit overflow and scale checks.
+## Worked Demo: Exact Rounding & Minor-Units Conversion on `12.345`
 
-## Verification & Performance Scorecard
+Every rounding mode uses single-step exact multi-limb integer rounding (matching Python `decimal.Decimal` across ties, negative signs, and multi-digit drops) and converts directly to integer minor units for ledgers and FX:
 
-| Axis | Verified Status (`Blood 0.0.26 #26b18274`, `macos-arm64`) |
-| :--- | :--- |
-| **Capability Isolation** | `caps: []` · zero production host `needs {}` · zero floating-point operations |
-| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 14/14 VM & `-O3` native · `--guard=underflow` · `--asan` |
-| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (1,558 cases, 55 corpus, **1,129 edges** observed) |
-| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **91.74%** (222/242 viable killed, 20 equivalent survived, **0 unviable**, 0 timeouts) |
-| **Native `-O3` Speed** | `bench_parse_format_100`: **4.88 µs/iter** (~49 ns/roundtrip, **4.25x** faster than Python `Decimal`) · `bench_mul_div_100`: **10.32 µs/iter** (~103 ns/chained op, **1.45x** faster than Rust stdlib `u128` baseline, **2.51x** faster than Python `Decimal`) |
-
-## Features (`v0.1.0`)
-
-- **Exact 96-Bit Signed Representation (`decimal.blood`):**
-  - `Decimal { lo: u64, hi: u32, scale: u8, negative: bool }` with `@derive(Copy, Eq, Hash)`, maximum mantissa `2^96 - 1 = 79_228_162_514_264_337_593_543_950_335`, exact scale `0..=28` (`MAX_SCALE = 28`), and canonical zero normalization (`mantissa == 0 => negative == false`, so `-0` and `-0.00` never carry a negative sign).
-  - Constants & constructors: `ZERO`, `ONE`, `NEG_ONE`, `MAX`, `MIN`, `Decimal.from_i64` (including `std.i64.MIN` without overflow), `Decimal.from_u64`, `Decimal.from_i64_with_scale`, and `Decimal.from_parts`.
-  - Accessors & predicates: `is_zero`, `is_negative`, `is_positive`, `scale`, `abs`, `neg`, `signum`, `normalize` (strips trailing fractional zeros), `rescale(target_scale, rounding)` (overflow-checked scaling up or exact single-rounding scaling down), and `round_dp(d, dp, mode)` for currency/precision rounding (e.g. `dp = 2` for USD/EUR, `dp = 0` for JPY).
-- **Six Exact Rounding Modes (`RoundingMode`):**
-  - `HalfEven` (Banker's rounding), `HalfUp` (ties away from zero), `HalfDown` (ties toward zero), `Floor` (toward `-infinity`), `Ceil` (toward `+infinity`), and `Truncate` (toward `0`) — verified against Python `decimal.Decimal` across positive/negative midpoint ties, near-ties, and multi-digit single-rounding traps (e.g. `1.445 -> 1.4`).
-- **Exact Multi-Limb Checked Arithmetic (`arith.blood`):**
-  - `cmp(a, b) -> Ordering`: exact cross-scale numerical comparison (`1.0 == 1.00`) without overflow.
-  - `checked_add(a, b)` & `checked_sub(a, b)`: exact scale-aligned arithmetic with 192-bit trailing-zero stripping (so `MAX + 0.00 == MAX`) and deterministic `Error.Overflow` rather than silent precision loss; `add_round(a, b, mode)` & `sub_round(a, b, mode)` when explicit fractional rounding is desired.
-  - `checked_mul(a, b)` (`HalfEven`) & `mul_round(a, b, mode)`: exact 192-bit intermediate product with single-rounding scale reduction when `scale_a + scale_b > 28` or mantissa exceeds 96 bits, failing `Error.Overflow` if the integer part exceeds `MAX`.
-  - `checked_div(a, b, mode)`: exact long division up to 28 fractional digits with single rounding at the final digit and `Error.DivisionByZero` protection.
-  - `checked_rem(a, b)`: exact remainder satisfying `a == trunc(a / b) * b + rem` across arbitrary scales with zero overflow.
-  - `min(a, b)`, `max(a, b)`, `clamp(d, lo, hi)`.
-- **Strict Parsing, Canonical Formatting & Minor-Unit Interop (`codec.blood`):**
-  - `parse(s: str) -> Decimal fails { Error }`: accepts optional leading `+`/`-`, ASCII digits with optional `.`, and optional scientific notation (`e`/`E` with signed integer exponent) with O(len(s)) bounded-exponent DoS protection (`1e999999999` / `1e-999999999` fail `Error.Overflow` immediately). Rejects empty strings, whitespace, underscores, `NaN`, `inf`, and trailing garbage (`Error.InvalidFormat`); normalizes `-0.00` to non-negative zero while preserving scale (`0..=28`).
-  - `format(d: Decimal) -> str` and `std.Show` implementation producing exact canonical base-10 text.
-  - `to_minor_units(d, dp, mode) -> i64 fails { Error }` and `from_minor_units(minor: i64, dp: u8) -> Decimal fails { Error }` for seamless interoperability with integer minor-unit ledgers, FX engines, and billing systems.
+| Input | `dp` | `RoundingMode` | `round_dp` | `to_minor_units` |
+| :--- | :---: | :--- | ---: | ---: |
+| `"12.345"` | `2` | `HalfEven` *(banker's)* | `"12.34"` | `1234` |
+| `"12.345"` | `2` | `HalfUp` *(away from 0)* | `"12.35"` | `1235` |
+| `"12.345"` | `2` | `Floor` *(toward −∞)* | `"12.34"` | `1234` |
+| `"12.345"` | `2` | `Ceil` *(toward +∞)* | `"12.35"` | `1235` |
+| `"-12.345"` | `2` | `HalfEven` | `"-12.34"` | `-1234` |
+| `"-12.345"` | `2` | `HalfUp` | `"-12.35"` | `-1235` |
+| `"-12.345"` | `2` | `Floor` | `"-12.35"` | `-1235` |
+| `"-12.345"` | `2` | `Ceil` | `"-12.34"` | `-1234` |
 
 ## Install
 
@@ -67,6 +52,38 @@ pub fn calculate_invoice_cents(
     blood_decimal.to_minor_units(rounded, 2u8, blood_decimal.RoundingMode.HalfEven)?
 }
 ```
+
+> Star `blood-decimal` to keep exact 96-bit fixed-point arithmetic and 6-mode banker's rounding in your Blood toolkit.
+
+## Verification & Performance Scorecard
+
+| Axis | Verified Status (`Blood 0.0.26 #26b18274`, `macos-arm64`) |
+| :--- | :--- |
+| **Capability Isolation** | `caps: []` · zero production host `needs {}` · zero floating-point operations |
+| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 14/14 VM & `-O3` native · `--guard=underflow` · `--asan` |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (1,558 cases, 55 corpus, **1,129 edges** observed) |
+| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **91.74%** (**222/242** viable killed, **20** zero/fast-path survivors, **0 unviable**, 0 timeouts) |
+| **Native `-O3` Speed** | `bench_parse_format_100`: **4.88 µs/iter** (~49 ns/roundtrip, **4.25x** faster than Python `Decimal`) · `bench_mul_div_100`: **10.32 µs/iter** (~103 ns/chained op, **1.45x** faster than Rust stdlib `u128` baseline, **2.51x** faster than Python `Decimal`) |
+
+## Features (`v0.1.0`)
+
+- **Exact 96-Bit Signed Representation (`decimal.blood`):**
+  - `Decimal { lo: u64, hi: u32, scale: u8, negative: bool }` with `@derive(Copy, Eq, Hash)`, maximum mantissa `2^96 - 1 = 79_228_162_514_264_337_593_543_950_335`, exact scale `0..=28` (`MAX_SCALE = 28`), and canonical zero normalization (`mantissa == 0 => negative == false`, so `-0` and `-0.00` never carry a negative sign).
+  - Constants & constructors: `ZERO`, `ONE`, `NEG_ONE`, `MAX`, `MIN`, `Decimal.from_i64` (including `std.i64.MIN` without overflow), `Decimal.from_u64`, `Decimal.from_i64_with_scale`, and `Decimal.from_parts`.
+  - Accessors & predicates: `is_zero`, `is_negative`, `is_positive`, `scale`, `abs`, `neg`, `signum`, `normalize` (strips trailing fractional zeros), `rescale(target_scale, rounding)` (overflow-checked scaling up or exact single-rounding scaling down), and `round_dp(d, dp, mode)` for currency/precision rounding (e.g. `dp = 2` for USD/EUR, `dp = 0` for JPY).
+- **Six Exact Rounding Modes (`RoundingMode`):**
+  - `HalfEven` (Banker's rounding), `HalfUp` (ties away from zero), `HalfDown` (ties toward zero), `Floor` (toward `-infinity`), `Ceil` (toward `+infinity`), and `Truncate` (toward `0`) — verified against Python `decimal.Decimal` across positive/negative midpoint ties, near-ties, and multi-digit single-rounding traps (e.g. `1.445 -> 1.4`).
+- **Exact Multi-Limb Checked Arithmetic (`arith.blood`):**
+  - `cmp(a, b) -> Ordering`: exact cross-scale numerical comparison (`1.0 == 1.00`) without overflow.
+  - `checked_add(a, b)` & `checked_sub(a, b)`: exact scale-aligned arithmetic with 192-bit trailing-zero stripping (so `MAX + 0.00 == MAX`) and deterministic `Error.Overflow` rather than silent precision loss; `add_round(a, b, mode)` & `sub_round(a, b, mode)` when explicit fractional rounding is desired.
+  - `checked_mul(a, b)` (`HalfEven`) & `mul_round(a, b, mode)`: exact 192-bit intermediate product with single-rounding scale reduction when `scale_a + scale_b > 28` or mantissa exceeds 96 bits, failing `Error.Overflow` if the integer part exceeds `MAX`.
+  - `checked_div(a, b, mode)`: exact long division up to 28 fractional digits with single rounding at the final digit and `Error.DivisionByZero` protection.
+  - `checked_rem(a, b)`: exact remainder satisfying `a == trunc(a / b) * b + rem` across arbitrary scales with zero overflow.
+  - `min(a, b)`, `max(a, b)`, `clamp(d, lo, hi)`.
+- **Strict Parsing, Canonical Formatting & Minor-Unit Interop (`codec.blood`):**
+  - `parse(s: str) -> Decimal fails { Error }`: accepts optional leading `+`/`-`, ASCII digits with optional `.`, and optional scientific notation (`e`/`E` with signed integer exponent) with O(len(s)) bounded-exponent DoS protection (`1e999999999` / `1e-999999999` fail `Error.Overflow` immediately). Rejects empty strings, whitespace, underscores, `NaN`, `inf`, and trailing garbage (`Error.InvalidFormat`); normalizes `-0.00` to non-negative zero while preserving scale (`0..=28`).
+  - `format(d: Decimal) -> str` and `std.Show` implementation producing exact canonical base-10 text.
+  - `to_minor_units(d, dp, mode) -> i64 fails { Error }` and `from_minor_units(minor: i64, dp: u8) -> Decimal fails { Error }` for seamless interoperability with integer minor-unit ledgers, FX engines, and billing systems.
 
 ## Verification & Benchmarks
 
