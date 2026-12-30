@@ -1,0 +1,706 @@
+namespace blood_decimal
+
+/// Internal unsigned 96-bit integer (`hi * 2^64 + lo`).
+@derive(Copy, Eq)
+struct U96 {
+    lo: u64
+    hi: u32
+}
+
+/// Internal unsigned 192-bit integer (`w2 * 2^128 + w1 * 2^64 + w0`).
+@derive(Copy, Eq)
+struct U192 {
+    w0: u64
+    w1: u64
+    w2: u64
+}
+
+const U96_ZERO: U96 = U96 { lo: 0, hi: 0u32 }
+const U96_ONE: U96 = U96 { lo: 1, hi: 0u32 }
+const U192_ZERO: U192 = U192 { w0: 0, w1: 0, w2: 0 }
+
+/// Exact `10^exp` for `exp in 0..=19` (all fit in `u64`).
+priv fn pow10_u64(exp: u8) -> u64 {
+    let p: u64 = 1
+    let i: u8 = 0u8
+    while i < exp {
+        p *= 10
+        i += 1u8
+    }
+    p
+}
+
+priv fn u96_is_zero(v: U96) -> bool {
+    v.lo == 0 && v.hi == 0u32
+}
+
+priv fn u96_cmp(a: U96, b: U96) -> Ordering {
+    if a.hi < b.hi {
+        return Ordering.Less
+    }
+    if a.hi > b.hi {
+        return Ordering.Greater
+    }
+    if a.lo < b.lo {
+        return Ordering.Less
+    }
+    if a.lo > b.lo {
+        return Ordering.Greater
+    }
+    Ordering.Equal
+}
+
+priv fn u96_add_checked(a: U96, b: U96) -> U96 fails { Error } {
+    let lo: u64 = a.lo.wrapping_add(b.lo)
+    let carry: u64 = if lo < a.lo { 1 } else { 0 }
+    let hi_sum: u64 = a.hi.to_u64() + b.hi.to_u64() + carry
+    if hi_sum > 0xFFFF_FFFFu64 {
+        fail Error.Overflow
+    }
+    U96 { lo, hi: hi_sum.to_u32() }
+}
+
+/// Computes `a - b` assuming `a >= b`.
+priv fn u96_sub_unchecked(a: U96, b: U96) -> U96 {
+    let borrow: u32 = if a.lo < b.lo { 1u32 } else { 0u32 }
+    let lo: u64 = a.lo.wrapping_sub(b.lo)
+    let hi: u32 = a.hi.wrapping_sub(b.hi).wrapping_sub(borrow)
+    U96 { lo, hi }
+}
+
+priv fn u96_mul_u64_checked(a: U96, m: u64) -> U96 fails { Error } {
+    let lo: u64 = a.lo.wrapping_mul(m)
+    let p0_hi: u64 = std.u64.mul_hi(a.lo, m)
+    let ah: u64 = a.hi.to_u64()
+    if std.u64.mul_hi(ah, m) != 0 {
+        fail Error.Overflow
+    }
+    let p1_lo: u64 = ah.wrapping_mul(m)
+    let hi_sum: u64 = p0_hi.wrapping_add(p1_lo)
+    if hi_sum < p0_hi || hi_sum > 0xFFFF_FFFFu64 {
+        fail Error.Overflow
+    }
+    U96 { lo, hi: hi_sum.to_u32() }
+}
+
+priv fn max_u8(a: u8, b: u8) -> u8 {
+    if a > b { a } else { b }
+}
+
+/// Multiplies `a` by `10^exp` (`exp <= 28`), failing with `Error.Overflow` if it exceeds 96 bits.
+priv fn u96_mul_pow10_checked(a: U96, exp: u8) -> U96 fails { Error } {
+    if exp <= 19u8 {
+        return u96_mul_u64_checked(a, pow10_u64(exp))?
+    }
+    let mid: U96 = u96_mul_u64_checked(a, 10_000_000_000_000_000_000u64)?
+    u96_mul_u64_checked(mid, pow10_u64(exp - 19u8))?
+}
+
+/// Divides `v` by a small `u64` divisor `d` (`1 <= d <= 1_000_000_000`), returning `(quot, rem)`.
+priv fn u96_div_u64_small(v: U96, d: u64) -> (U96, u64) {
+    if v.hi == 0u32 {
+        return (U96 { lo: v.lo / d, hi: 0u32 }, v.lo % d)
+    }
+    let h: u64 = v.hi.to_u64()
+    let q_hi: u64 = h / d
+    let rem: u64 = h % d
+    let hi32: u64 = (rem << 32) | (v.lo >> 32)
+    let q_lo_hi: u64 = hi32 / d
+    rem = hi32 % d
+    let lo32: u64 = (rem << 32) | (v.lo & 0xFFFF_FFFFu64)
+    let q_lo_lo: u64 = lo32 / d
+    rem = lo32 % d
+    (U96 { lo: (q_lo_hi << 32) | q_lo_lo, hi: q_hi.to_u32() }, rem)
+}
+
+/// Exact rounding predicate for magnitude `q + r / d` with `0 <= r < d`.
+priv fn should_round_up(
+    negative: bool,
+    lsb_odd: bool,
+    cmp_half: Ordering,
+    rem_nonzero: bool,
+    mode: RoundingMode,
+) -> bool {
+    if !rem_nonzero {
+        return false
+    }
+    match mode {
+        RoundingMode.Truncate => false
+        RoundingMode.Floor => negative
+        RoundingMode.Ceil => !negative
+        RoundingMode.HalfUp => cmp_half != Ordering.Less
+        RoundingMode.HalfDown => cmp_half == Ordering.Greater
+        RoundingMode.HalfEven => {
+            if cmp_half == Ordering.Greater {
+                true
+            } else if cmp_half == Ordering.Equal {
+                lsb_odd
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Exact single-rounding division of `v` by `10^drop` (`1 <= drop <= 28`).
+/// Since `drop >= 1`, `v / 10^drop + 1` is guaranteed to fit in `U96`.
+priv fn u96_div_pow10_round(v: U96, drop: u8, negative: bool, mode: RoundingMode) -> U96 {
+    let q: U96 = v
+    let last_digit: u64 = 0
+    let lower_nonzero: bool = false
+    let i: u8 = 0u8
+    while i < drop {
+        if last_digit != 0 {
+            lower_nonzero = true
+        }
+        let (next_q, rem) = u96_div_u64_small(q, 10)
+        q = next_q
+        last_digit = rem
+        i += 1u8
+    }
+    let rem_nonzero: bool = last_digit != 0 || lower_nonzero
+    let cmp_half: Ordering = if last_digit > 5 || (last_digit == 5 && lower_nonzero) {
+        Ordering.Greater
+    } else if last_digit == 5 {
+        Ordering.Equal
+    } else {
+        Ordering.Less
+    }
+    if should_round_up(negative, (q.lo & 1) == 1, cmp_half, rem_nonzero, mode) {
+        let lo: u64 = q.lo.wrapping_add(1)
+        let carry: u32 = if lo == 0 { 1u32 } else { 0u32 }
+        U96 { lo, hi: q.hi.wrapping_add(carry) }
+    } else {
+        q
+    }
+}
+
+priv fn u192_from_u96(v: U96) -> U192 {
+    U192 { w0: v.lo, w1: v.hi.to_u64(), w2: 0 }
+}
+
+priv fn u192_is_zero(v: U192) -> bool {
+    v.w0 == 0 && v.w1 == 0 && v.w2 == 0
+}
+
+priv fn u192_fits_u96(v: U192) -> bool {
+    v.w2 == 0 && v.w1 <= 0xFFFF_FFFFu64
+}
+
+/// Computes `a - b` assuming `a >= b` (where `b` is a 96-bit magnitude).
+priv fn u192_sub_u96(a: U192, b: U96) -> U192 {
+    let b0: u64 = if a.w0 < b.lo { 1 } else { 0 }
+    let w0: u64 = a.w0.wrapping_sub(b.lo)
+    let bh: u64 = b.hi.to_u64()
+    let w1_mid: u64 = a.w1.wrapping_sub(bh)
+    let b1a: u64 = if a.w1 < bh { 1 } else { 0 }
+    let w1: u64 = w1_mid.wrapping_sub(b0)
+    let b1b: u64 = if w1_mid < b0 { 1 } else { 0 }
+    let w2: u64 = a.w2.wrapping_sub(b1a + b1b)
+    U192 { w0, w1, w2 }
+}
+
+priv fn u192_mul_u64(a: U192, m: u64) -> U192 {
+    let p0_lo: u64 = a.w0.wrapping_mul(m)
+    let p0_hi: u64 = std.u64.mul_hi(a.w0, m)
+    let p1_lo: u64 = a.w1.wrapping_mul(m)
+    let p1_hi: u64 = std.u64.mul_hi(a.w1, m)
+    let w1: u64 = p1_lo.wrapping_add(p0_hi)
+    let c1: u64 = if w1 < p1_lo { 1 } else { 0 }
+    let p2_lo: u64 = a.w2.wrapping_mul(m)
+    let w2: u64 = p2_lo.wrapping_add(p1_hi).wrapping_add(c1)
+    U192 { w0: p0_lo, w1, w2 }
+}
+
+/// Exact `a * 10^exp` in `U192` for `exp <= 28` (always `< 2^190 < 2^192`).
+priv fn u96_mul_pow10_u192(a: U96, exp: u8) -> U192 {
+    let v: U192 = u192_from_u96(a)
+    if exp <= 19u8 {
+        return u192_mul_u64(v, pow10_u64(exp))
+    }
+    let mid: U192 = u192_mul_u64(v, 10_000_000_000_000_000_000u64)
+    u192_mul_u64(mid, pow10_u64(exp - 19u8))
+}
+
+/// Exact 96-bit x 96-bit -> 192-bit unsigned multiplication (never overflows `U192`).
+priv fn u96_mul_u96_to_u192(a: U96, b: U96) -> U192 {
+    let ah: u64 = a.hi.to_u64()
+    let bh: u64 = b.hi.to_u64()
+    let p0_lo: u64 = a.lo.wrapping_mul(b.lo)
+    let p0_hi: u64 = std.u64.mul_hi(a.lo, b.lo)
+    let p1_lo: u64 = a.lo.wrapping_mul(bh)
+    let p1_hi: u64 = std.u64.mul_hi(a.lo, bh)
+    let p2_lo: u64 = b.lo.wrapping_mul(ah)
+    let p2_hi: u64 = std.u64.mul_hi(b.lo, ah)
+    let p3: u64 = ah * bh
+    let s1: u64 = p0_hi.wrapping_add(p1_lo)
+    let c1: u64 = if s1 < p0_hi { 1 } else { 0 }
+    let w1: u64 = s1.wrapping_add(p2_lo)
+    let c2: u64 = if w1 < s1 { 1 } else { 0 }
+    let w2: u64 = p3.wrapping_add(p1_hi).wrapping_add(p2_hi).wrapping_add(c1 + c2)
+    U192 { w0: p0_lo, w1, w2 }
+}
+
+/// Divides `v` by a small `u64` divisor `d` (`1 <= d <= 1_000_000_000`), returning `(quot, rem)`.
+priv fn u192_div_u64_small(v: U192, d: u64) -> (U192, u64) {
+    if v.w2 == 0 && v.w1 == 0 {
+        return (U192 { w0: v.w0 / d, w1: 0, w2: 0 }, v.w0 % d)
+    }
+    let rem: u64 = 0
+
+    let w2_hi: u64 = v.w2 >> 32
+    let q2_hi: u64 = w2_hi / d
+    rem = w2_hi % d
+    let w2_lo: u64 = (rem << 32) | (v.w2 & 0xFFFF_FFFFu64)
+    let q2_lo: u64 = w2_lo / d
+    rem = w2_lo % d
+    let q2: u64 = (q2_hi << 32) | q2_lo
+
+    let w1_hi: u64 = (rem << 32) | (v.w1 >> 32)
+    let q1_hi: u64 = w1_hi / d
+    rem = w1_hi % d
+    let w1_lo: u64 = (rem << 32) | (v.w1 & 0xFFFF_FFFFu64)
+    let q1_lo: u64 = w1_lo / d
+    rem = w1_lo % d
+    let q1: u64 = (q1_hi << 32) | q1_lo
+
+    let w0_hi: u64 = (rem << 32) | (v.w0 >> 32)
+    let q0_hi: u64 = w0_hi / d
+    rem = w0_hi % d
+    let w0_lo: u64 = (rem << 32) | (v.w0 & 0xFFFF_FFFFu64)
+    let q0_lo: u64 = w0_lo / d
+    rem = w0_lo % d
+    let q0: u64 = (q0_hi << 32) | q0_lo
+
+    (U192 { w0: q0, w1: q1, w2: q2 }, rem)
+}
+
+/// Exact unsigned division of 192-bit `num` by non-zero 96-bit `den`, returning `(quot, rem)`.
+priv fn u192_div_rem_u96(num: U192, den: U96) -> (U192, U96) {
+    if num.w2 == 0 && num.w1 == 0 && den.hi == 0u32 {
+        return (
+            U192 { w0: num.w0 / den.lo, w1: 0, w2: 0 },
+            U96 { lo: num.w0 % den.lo, hi: 0u32 },
+        )
+    }
+    let q0: u64 = 0
+    let q1: u64 = 0
+    let q2: u64 = 0
+    let rem_lo: u64 = 0
+    let rem_hi: u32 = 0u32
+
+    let start_limb: u64 = if num.w2 != 0 {
+        2
+    } else if num.w1 != 0 {
+        1
+    } else {
+        0
+    }
+
+    let limb: u64 = start_limb + 1
+    while limb > 0 {
+        limb -= 1
+        let word: u64 = if limb == 2 {
+            num.w2
+        } else if limb == 1 {
+            num.w1
+        } else {
+            num.w0
+        }
+        let q_word: u64 = 0
+        for i in 0..64 {
+            let shift: u64 = 63 - i
+            let bit: u64 = (word >> shift) & 1
+            let carry: bool = (rem_hi >> 31) != 0u32
+            rem_hi = ((rem_hi & 0x7FFF_FFFFu32) << 1) | (rem_lo >> 63).to_u32()
+            rem_lo = ((rem_lo & 0x7FFF_FFFF_FFFF_FFFFu64) << 1) | bit
+            if carry || rem_hi > den.hi || (rem_hi == den.hi && rem_lo >= den.lo) {
+                let borrow: u32 = if rem_lo < den.lo { 1u32 } else { 0u32 }
+                rem_lo = rem_lo.wrapping_sub(den.lo)
+                rem_hi = rem_hi.wrapping_sub(den.hi).wrapping_sub(borrow)
+                q_word |= 1u64 << shift
+            }
+        }
+        if limb == 2 {
+            q2 = q_word
+        } else if limb == 1 {
+            q1 = q_word
+        } else {
+            q0 = q_word
+        }
+    }
+    (U192 { w0: q0, w1: q1, w2: q2 }, U96 { lo: rem_lo, hi: rem_hi })
+}
+
+/// Computes `(digit, next_rem) = (rem * 10) / den` where `rem < den` (so `digit` is in `0..=9`).
+priv fn u96_mul10_div_rem(rem: U96, den: U96) -> (u64, U96) {
+    if den.hi == 0u32 && rem.lo <= 1_844_674_407_370_955_161u64 {
+        let r10: u64 = rem.lo * 10
+        return (r10 / den.lo, U96 { lo: r10 % den.lo, hi: 0u32 })
+    }
+    // 100-bit exact rem * 10 stored in (r_lo, r_hi).
+    let r_lo: u64 = rem.lo.wrapping_mul(10)
+    let r_hi: u64 = rem.hi.to_u64() * 10 + std.u64.mul_hi(rem.lo, 10)
+    let digit: u64 = 0
+    // Subtract 8*den, 4*den, 2*den, 1*den in order.
+    let k: u64 = 4
+    while k > 0 {
+        k -= 1
+        let d_lo: u64 = den.lo << k
+        let d_hi: u64 = if k == 0 {
+            den.hi.to_u64()
+        } else {
+            (den.hi.to_u64() << k) | (den.lo >> (64 - k))
+        }
+        if r_hi > d_hi || (r_hi == d_hi && r_lo >= d_lo) {
+            let borrow: u64 = if r_lo < d_lo { 1 } else { 0 }
+            r_lo = r_lo.wrapping_sub(d_lo)
+            r_hi = r_hi.wrapping_sub(d_hi).wrapping_sub(borrow)
+            digit |= 1u64 << k
+        }
+    }
+    (digit, U96 { lo: r_lo, hi: r_hi.to_u32() })
+}
+
+/// Reduces a 192-bit magnitude and scale (`0..=56`) into a canonical 96-bit `Decimal`
+/// using exact single rounding when scale > `MAX_SCALE` or magnitude > `2^96 - 1`.
+priv fn u192_reduce_to_decimal(
+    mag: U192,
+    scale: u8,
+    negative: bool,
+    mode: RoundingMode,
+) -> Decimal fails { Error } {
+    if u192_is_zero(mag) {
+        let s: u8 = if scale > MAX_SCALE { MAX_SCALE } else { scale }
+        return Decimal { lo: 0, hi: 0u32, scale: s, negative: false }
+    }
+    let q: U192 = mag
+    let cur_scale: u8 = scale
+    let last_digit: u64 = 0
+    let lower_nonzero: bool = false
+    while cur_scale > MAX_SCALE || !u192_fits_u96(q) {
+        if cur_scale == 0u8 {
+            fail Error.Overflow
+        }
+        if last_digit != 0 {
+            lower_nonzero = true
+        }
+        let (next_q, rem) = u192_div_u64_small(q, 10)
+        q = next_q
+        last_digit = rem
+        cur_scale -= 1u8
+    }
+
+    let res: U96 = U96 { lo: q.w0, hi: q.w1.to_u32() }
+    let rem_nonzero: bool = last_digit != 0 || lower_nonzero
+    if rem_nonzero {
+        let cmp_half: Ordering = if last_digit > 5 || (last_digit == 5 && lower_nonzero) {
+            Ordering.Greater
+        } else if last_digit == 5 {
+            Ordering.Equal
+        } else {
+            Ordering.Less
+        }
+        if should_round_up(negative, (res.lo & 1) == 1, cmp_half, true, mode) {
+            let inc_res: Result<U96, Error> = try u96_add_checked(res, U96_ONE)
+            if inc_res is .Ok(inc) {
+                res = inc
+            } else {
+                // res == U96_MAX (ends in digit 5) and rem_nonzero is true => strictly > ...33.5.
+                if cur_scale == 0u8 {
+                    fail Error.Overflow
+                }
+                let (q10, _) = u96_div_u64_small(res, 10)
+                res = u96_add_checked(q10, U96_ONE)?
+                cur_scale -= 1u8
+            }
+        }
+    }
+    let norm_neg: bool = if u96_is_zero(res) { false } else { negative }
+    Decimal { lo: res.lo, hi: res.hi, scale: cur_scale, negative: norm_neg }
+}
+
+/// Exact cross-scale numerical comparison (`1.0 == 1.00`, `-0.0 == 0`). Never overflows.
+pub fn cmp(a: Decimal, b: Decimal) -> Ordering {
+    if a.is_negative() && !b.is_negative() {
+        return Ordering.Less
+    }
+    if !a.is_negative() && b.is_negative() {
+        return Ordering.Greater
+    }
+
+    let am: U96 = U96 { lo: a.lo, hi: a.hi }
+    let bm: U96 = U96 { lo: b.lo, hi: b.hi }
+    let mag_ord: Ordering = if a.scale == b.scale {
+        u96_cmp(am, bm)
+    } else if a.scale < b.scale {
+        let scaled_a: Result<U96, Error> = try u96_mul_pow10_checked(am, b.scale - a.scale)
+        if scaled_a is .Ok(sa) {
+            u96_cmp(sa, bm)
+        } else {
+            // am * 10^(b.scale - a.scale) >= 2^96 > bm.
+            Ordering.Greater
+        }
+    } else {
+        let scaled_b: Result<U96, Error> = try u96_mul_pow10_checked(bm, a.scale - b.scale)
+        if scaled_b is .Ok(sb) {
+            u96_cmp(am, sb)
+        } else {
+            // bm * 10^(a.scale - b.scale) >= 2^96 > am.
+            Ordering.Less
+        }
+    }
+
+    if a.is_negative() {
+        match mag_ord {
+            Ordering.Less => Ordering.Greater
+            Ordering.Greater => Ordering.Less
+            Ordering.Equal => Ordering.Equal
+        }
+    } else {
+        mag_ord
+    }
+}
+
+priv fn u192_add(a: U192, b: U192) -> U192 {
+    let w0: u64 = a.w0.wrapping_add(b.w0)
+    let c0: u64 = if w0 < a.w0 { 1 } else { 0 }
+    let w1_mid: u64 = a.w1.wrapping_add(b.w1)
+    let c1a: u64 = if w1_mid < a.w1 { 1 } else { 0 }
+    let w1: u64 = w1_mid.wrapping_add(c0)
+    let c1b: u64 = if w1 < w1_mid { 1 } else { 0 }
+    let w2: u64 = a.w2.wrapping_add(b.w2).wrapping_add(c1a + c1b)
+    U192 { w0, w1, w2 }
+}
+
+/// Internal exact 192-bit aligned signed sum `(mag_u192, negative, target_scale)`.
+/// Only invoked when the 96-bit fast path overflows; for opposite signs, the scaled
+/// operand strictly exceeds `U96_MAX >= unscaled`.
+priv fn aligned_sum_u192(a: Decimal, b: Decimal) -> (U192, bool, u8) {
+    let target_scale: u8 = max_u8(a.scale, b.scale)
+    let a_mag: U96 = U96 { lo: a.lo, hi: a.hi }
+    let b_mag: U96 = U96 { lo: b.lo, hi: b.hi }
+    let aneg: bool = a.is_negative()
+    let bneg: bool = b.is_negative()
+    if aneg == bneg {
+        let am: U192 = u96_mul_pow10_u192(a_mag, target_scale - a.scale)
+        let bm: U192 = u96_mul_pow10_u192(b_mag, target_scale - b.scale)
+        (u192_add(am, bm), aneg, target_scale)
+    } else if a.scale < b.scale {
+        let am: U192 = u96_mul_pow10_u192(a_mag, target_scale - a.scale)
+        (u192_sub_u96(am, b_mag), aneg, target_scale)
+    } else {
+        let bm: U192 = u96_mul_pow10_u192(b_mag, target_scale - b.scale)
+        (u192_sub_u96(bm, a_mag), bneg, target_scale)
+    }
+}
+
+/// Exact checked decimal addition (`a + b`).
+///
+/// Aligns operands to `max(a.scale, b.scale)`. If the intermediate value exceeds 96 bits only
+/// because of trailing fractional zeros (e.g. `MAX + 0.00`), strips exact trailing zeros so
+/// no precision is lost. Fails with `Error.Overflow` if the exact sum cannot fit in 96 bits.
+pub fn checked_add(a: Decimal, b: Decimal) -> Decimal fails { Error } {
+    let target_scale: u8 = max_u8(a.scale, b.scale)
+    // Fast 96-bit path when both operands align cleanly in 96 bits.
+    let am_res: Result<U96, Error> = try u96_mul_pow10_checked(U96 { lo: a.lo, hi: a.hi }, target_scale - a.scale)
+    let bm_res: Result<U96, Error> = try u96_mul_pow10_checked(U96 { lo: b.lo, hi: b.hi }, target_scale - b.scale)
+    if am_res is .Ok(am) {
+        if bm_res is .Ok(bm) {
+            let aneg: bool = a.is_negative()
+            let bneg: bool = b.is_negative()
+            if aneg == bneg {
+                let sum_res: Result<U96, Error> = try u96_add_checked(am, bm)
+                if sum_res is .Ok(sum) {
+                    let norm_neg: bool = if u96_is_zero(sum) { false } else { aneg }
+                    return Decimal { lo: sum.lo, hi: sum.hi, scale: target_scale, negative: norm_neg }
+                }
+            } else {
+                return match u96_cmp(am, bm) {
+                    Ordering.Greater => {
+                        let diff: U96 = u96_sub_unchecked(am, bm)
+                        Decimal { lo: diff.lo, hi: diff.hi, scale: target_scale, negative: aneg }
+                    }
+                    Ordering.Less => {
+                        let diff: U96 = u96_sub_unchecked(bm, am)
+                        Decimal { lo: diff.lo, hi: diff.hi, scale: target_scale, negative: bneg }
+                    }
+                    Ordering.Equal => Decimal { lo: 0, hi: 0u32, scale: target_scale, negative: false }
+                }
+            }
+        }
+    }
+
+    // Exact 192-bit fallback: strips only exact trailing fractional zeros to fit 96 bits.
+    let (sum_wide, neg, s) = aligned_sum_u192(a, b)
+    let cur: U192 = sum_wide
+    let cur_scale: u8 = s
+    while !u192_fits_u96(cur) {
+        if cur_scale == 0u8 {
+            fail Error.Overflow
+        }
+        let (next_q, rem) = u192_div_u64_small(cur, 10)
+        if rem != 0 {
+            fail Error.Overflow
+        }
+        cur = next_q
+        cur_scale -= 1u8
+    }
+    let norm_neg: bool = if u192_is_zero(cur) { false } else { neg }
+    Decimal { lo: cur.w0, hi: cur.w1.to_u32(), scale: cur_scale, negative: norm_neg }
+}
+
+/// Exact checked decimal subtraction (`a - b`), equivalent to `checked_add(a, b.neg())`.
+pub fn checked_sub(a: Decimal, b: Decimal) -> Decimal fails { Error } {
+    checked_add(a, b.neg())?
+}
+
+/// Rounded decimal addition (`a + b`) with explicit `RoundingMode` when excess fractional
+/// digits overflow 96 bits. Fails with `Error.Overflow` if the integer part exceeds `MAX`.
+pub fn add_round(a: Decimal, b: Decimal, mode: RoundingMode) -> Decimal fails { Error } {
+    let exact_res: Result<Decimal, Error> = try checked_add(a, b)
+    if exact_res is .Ok(d) {
+        return d
+    }
+    let (sum_wide, neg, s) = aligned_sum_u192(a, b)
+    u192_reduce_to_decimal(sum_wide, s, neg, mode)?
+}
+
+/// Rounded decimal subtraction (`a - b`) with explicit `RoundingMode`.
+pub fn sub_round(a: Decimal, b: Decimal, mode: RoundingMode) -> Decimal fails { Error } {
+    add_round(a, b.neg(), mode)?
+}
+
+/// Exact 192-bit multiplication (`a * b`) with explicit `RoundingMode` when `a.scale + b.scale > 28`
+/// or the intermediate mantissa exceeds 96 bits. Fails with `Error.Overflow` if the integer part
+/// exceeds `MAX`.
+pub fn mul_round(a: Decimal, b: Decimal, mode: RoundingMode) -> Decimal fails { Error } {
+    let prod: U192 = u96_mul_u96_to_u192(U96 { lo: a.lo, hi: a.hi }, U96 { lo: b.lo, hi: b.hi })
+    let total_scale: u8 = a.scale + b.scale
+    let neg: bool = a.is_negative() != b.is_negative()
+    u192_reduce_to_decimal(prod, total_scale, neg, mode)?
+}
+
+/// Checked decimal multiplication (`a * b`) using `RoundingMode.HalfEven` (Banker's rounding)
+/// when reducing precision beyond 96 bits or `MAX_SCALE`.
+pub fn checked_mul(a: Decimal, b: Decimal) -> Decimal fails { Error } {
+    mul_round(a, b, RoundingMode.HalfEven)?
+}
+
+/// Exact checked decimal division (`a / b`) producing up to `MAX_SCALE` (28) fractional digits
+/// with single rounding at the final digit under `mode`.
+///
+/// Fails with `Error.DivisionByZero` if `b == 0` or `Error.Overflow` if the quotient exceeds `MAX`.
+pub fn checked_div(a: Decimal, b: Decimal, mode: RoundingMode) -> Decimal fails { Error } {
+    if b.is_zero() {
+        fail Error.DivisionByZero
+    }
+    if a.is_zero() {
+        return ZERO
+    }
+    let res_neg: bool = a.is_negative() != b.is_negative()
+    let a_mag: U96 = U96 { lo: a.lo, hi: a.hi }
+    let b_mag: U96 = U96 { lo: b.lo, hi: b.hi }
+
+    let (num, scale) = if b.scale > a.scale {
+        (u96_mul_pow10_u192(a_mag, b.scale - a.scale), 0u8)
+    } else {
+        (u192_from_u96(a_mag), a.scale - b.scale)
+    }
+
+    let (q_wide, rem) = u192_div_rem_u96(num, b_mag)
+    if !u192_fits_u96(q_wide) {
+        fail Error.Overflow
+    }
+    let q: U96 = U96 { lo: q_wide.w0, hi: q_wide.w1.to_u32() }
+
+    while !u96_is_zero(rem) && scale < MAX_SCALE {
+        let q10_res: Result<U96, Error> = try u96_mul_u64_checked(q, 10)
+        if q10_res is .Ok(q10) {
+            let (digit, next_rem) = u96_mul10_div_rem(rem, b_mag)
+            let next_q_res: Result<U96, Error> = try u96_add_checked(q10, U96 { lo: digit, hi: 0u32 })
+            if next_q_res is .Ok(next_q) {
+                q = next_q
+                rem = next_rem
+                scale += 1u8
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+
+    if !u96_is_zero(rem) {
+        let diff: U96 = u96_sub_unchecked(b_mag, rem)
+        let cmp_half: Ordering = u96_cmp(rem, diff)
+        if should_round_up(res_neg, (q.lo & 1) == 1, cmp_half, true, mode) {
+            let inc_res: Result<U96, Error> = try u96_add_checked(q, U96_ONE)
+            if inc_res is .Ok(inc) {
+                q = inc
+            } else {
+                if scale == 0u8 {
+                    fail Error.Overflow
+                }
+                let (q10, _) = u96_div_u64_small(q, 10)
+                q = u96_add_checked(q10, U96_ONE)?
+                scale -= 1u8
+            }
+        }
+    }
+
+    let norm_neg: bool = if u96_is_zero(q) { false } else { res_neg }
+    Decimal { lo: q.lo, hi: q.hi, scale, negative: norm_neg }
+}
+
+/// Exact decimal remainder (`a % b`) satisfying `a == trunc(a / b) * b + rem`.
+/// Sign matches `a` (canonicalized to `false` when remainder is zero).
+/// Fails with `Error.DivisionByZero` if `b == 0`.
+pub fn checked_rem(a: Decimal, b: Decimal) -> Decimal fails { Error } {
+    if b.is_zero() {
+        fail Error.DivisionByZero
+    }
+    let target_scale: u8 = max_u8(a.scale, b.scale)
+    let a_mag: U96 = U96 { lo: a.lo, hi: a.hi }
+    let b_mag: U96 = U96 { lo: b.lo, hi: b.hi }
+    let rem_mag: U96 = if a.scale >= b.scale {
+        let b_scaled_res: Result<U96, Error> = try u96_mul_pow10_checked(b_mag, a.scale - b.scale)
+        if b_scaled_res is .Ok(b_scaled) {
+            let (_, r) = u192_div_rem_u96(u192_from_u96(a_mag), b_scaled)
+            r
+        } else {
+            // b * 10^(a.scale - b.scale) >= 2^96 > a_mag => trunc(a / b) == 0, rem == a.
+            a_mag
+        }
+    } else {
+        let a_wide: U192 = u96_mul_pow10_u192(a_mag, b.scale - a.scale)
+        let (_, r) = u192_div_rem_u96(a_wide, b_mag)
+        r
+    }
+    let norm_neg: bool = if u96_is_zero(rem_mag) { false } else { a.is_negative() }
+    Decimal { lo: rem_mag.lo, hi: rem_mag.hi, scale: target_scale, negative: norm_neg }
+}
+
+/// Returns the numerically smaller of `a` and `b`.
+pub fn min(a: Decimal, b: Decimal) -> Decimal {
+    if cmp(a, b) == Ordering.Greater { b } else { a }
+}
+
+/// Returns the numerically larger of `a` and `b`.
+pub fn max(a: Decimal, b: Decimal) -> Decimal {
+    if cmp(a, b) == Ordering.Less { b } else { a }
+}
+
+/// Clamps `d` into the inclusive interval `[lo, hi]`.
+/// If `lo > hi`, the bounds are ordered automatically.
+pub fn clamp(d: Decimal, lo: Decimal, hi: Decimal) -> Decimal {
+    let low: Decimal = if cmp(lo, hi) == Ordering.Greater { hi } else { lo }
+    let high: Decimal = if cmp(lo, hi) == Ordering.Greater { lo } else { hi }
+    if cmp(d, low) == Ordering.Less {
+        low
+    } else if cmp(d, high) == Ordering.Greater {
+        high
+    } else {
+        d
+    }
+}

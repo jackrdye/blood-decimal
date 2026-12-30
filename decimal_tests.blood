@@ -1,0 +1,792 @@
+namespace blood_decimal
+
+// =============================================================================
+// 1. Constants, Constructors, Predicates & Canonical Zero Normalization
+// =============================================================================
+
+test "constants, constructors, predicates, and canonical zero normalization" {
+    assert MAX_SCALE == 28u8
+    assert ZERO.is_zero()
+    assert !ZERO.is_negative()
+    assert !ZERO.is_positive()
+    assert ZERO.scale() == 0u8
+    assert ZERO.signum() == ZERO
+    assert ZERO.abs() == ZERO
+    assert ZERO.neg() == ZERO
+
+    assert ONE.is_positive()
+    assert !ONE.is_zero()
+    assert !ONE.is_negative()
+    assert ONE.signum() == ONE
+    assert ONE.neg() == NEG_ONE
+    assert NEG_ONE.is_negative()
+    assert !NEG_ONE.is_positive()
+    assert !NEG_ONE.is_zero()
+    assert NEG_ONE.signum() == NEG_ONE
+    assert NEG_ONE.abs() == ONE
+    assert NEG_ONE.neg() == ONE
+
+    // MAX and MIN exact 96-bit decimal strings
+    assert format(MAX) == "79228162514264337593543950335"
+    assert format(MIN) == "-79228162514264337593543950335"
+    assert MAX.neg() == MIN
+    assert MIN.abs() == MAX
+    assert MAX.signum() == ONE
+    assert MIN.signum() == NEG_ONE
+
+    // from_i64 including 0, positive, negative, i64::MAX, and i64::MIN
+    assert Decimal.from_i64(0) == ZERO
+    assert Decimal.from_i64(42) == Decimal.from_parts(42, 0u32, 0u8, false)?
+    assert format(Decimal.from_i64(std.i64.MAX)) == "9223372036854775807"
+    assert format(Decimal.from_i64(std.i64.MIN)) == "-9223372036854775808"
+    assert format(Decimal.from_u64(std.u64.MAX)) == "18446744073709551615"
+    assert Decimal.from_u64(0) == ZERO
+
+    // from_i64_with_scale & scale boundary validation
+    let cents: Decimal = Decimal.from_i64_with_scale(-12345, 2u8)?
+    assert format(cents) == "-123.45"
+    assert cents.scale() == 2u8
+    let z28: Decimal = Decimal.from_i64_with_scale(0, 28u8)?
+    assert z28.is_zero()
+    assert !z28.is_negative()
+    assert z28.scale() == 28u8
+    assert (try Decimal.from_i64_with_scale(1, 29u8)) == .Err(Error.InvalidScale)
+
+    // from_parts enforces canonical zero (-0 -> +0) and scale <= 28
+    let nz: Decimal = Decimal.from_parts(0, 0u32, 3u8, true)?
+    assert !nz.negative
+    assert nz.is_zero()
+    assert nz.scale() == 3u8
+    assert format(nz) == "0.000"
+    assert nz.neg() == nz
+    assert (try Decimal.from_parts(1, 0u32, 29u8, false)) == .Err(Error.InvalidScale)
+
+    // Even a manually constructed raw struct literal with negative zero behaves canonically
+    let raw_neg_zero: Decimal = Decimal { lo: 0, hi: 0u32, scale: 2u8, negative: true }
+    assert raw_neg_zero.is_zero()
+    assert !raw_neg_zero.is_negative()
+    assert !raw_neg_zero.is_positive()
+    assert raw_neg_zero.signum() == ZERO
+    assert format(raw_neg_zero) == "0.00"
+    assert !round_dp(raw_neg_zero, 2u8, RoundingMode.HalfEven)?.negative
+
+    // Non-zero hi-limb predicate check
+    let hi_only: Decimal = Decimal.from_parts(0, 1u32, 0u8, false)?
+    assert !hi_only.is_zero()
+    assert hi_only.is_positive()
+    assert format(hi_only) == "18446744073709551616"
+    assert format(hi_only.neg()) == "-18446744073709551616"
+}
+
+// =============================================================================
+// 2. Normalization, Rescaling & All 6 Rounding Modes (Python Decimal Golden)
+// =============================================================================
+
+test "normalize strips trailing fractional zeros and canonicalizes zero" {
+    assert parse("1.2000")?.normalize() == parse("1.2")?
+    assert parse("100.000")?.normalize() == parse("100")?
+    assert parse("-0.0000")?.normalize() == ZERO
+    assert parse("0.0000000000000000000000000000")?.normalize() == ZERO
+    assert parse("1000")?.normalize() == parse("1000")?
+    assert parse("-1234567890123456789000.00")?.normalize() == parse("-1234567890123456789000")?
+    assert parse("0.0000000000000000000000000010")?.normalize() == parse("0.000000000000000000000000001")?
+}
+
+test "all 6 rounding modes match Python Decimal across positive, negative, ties, and multi-digit drops" {
+    // 1.25 -> dp=1 (positive exact half, even quotient 12)
+    let p_even: Decimal = parse("1.25")?
+    assert format(round_dp(p_even, 1u8, RoundingMode.HalfEven)?) == "1.2"
+    assert format(round_dp(p_even, 1u8, RoundingMode.HalfUp)?) == "1.3"
+    assert format(round_dp(p_even, 1u8, RoundingMode.HalfDown)?) == "1.2"
+    assert format(round_dp(p_even, 1u8, RoundingMode.Floor)?) == "1.2"
+    assert format(round_dp(p_even, 1u8, RoundingMode.Ceil)?) == "1.3"
+    assert format(round_dp(p_even, 1u8, RoundingMode.Truncate)?) == "1.2"
+
+    // 1.35 -> dp=1 (positive exact half, odd quotient 13)
+    let p_odd: Decimal = parse("1.35")?
+    assert format(round_dp(p_odd, 1u8, RoundingMode.HalfEven)?) == "1.4"
+    assert format(round_dp(p_odd, 1u8, RoundingMode.HalfUp)?) == "1.4"
+    assert format(round_dp(p_odd, 1u8, RoundingMode.HalfDown)?) == "1.3"
+    assert format(round_dp(p_odd, 1u8, RoundingMode.Floor)?) == "1.3"
+    assert format(round_dp(p_odd, 1u8, RoundingMode.Ceil)?) == "1.4"
+    assert format(round_dp(p_odd, 1u8, RoundingMode.Truncate)?) == "1.3"
+
+    // -1.25 -> dp=1 (negative exact half, even quotient 12)
+    let n_even: Decimal = parse("-1.25")?
+    assert format(round_dp(n_even, 1u8, RoundingMode.HalfEven)?) == "-1.2"
+    assert format(round_dp(n_even, 1u8, RoundingMode.HalfUp)?) == "-1.3"
+    assert format(round_dp(n_even, 1u8, RoundingMode.HalfDown)?) == "-1.2"
+    assert format(round_dp(n_even, 1u8, RoundingMode.Floor)?) == "-1.3"
+    assert format(round_dp(n_even, 1u8, RoundingMode.Ceil)?) == "-1.2"
+    assert format(round_dp(n_even, 1u8, RoundingMode.Truncate)?) == "-1.2"
+
+    // -1.35 -> dp=1 (negative exact half, odd quotient 13)
+    let n_odd: Decimal = parse("-1.35")?
+    assert format(round_dp(n_odd, 1u8, RoundingMode.HalfEven)?) == "-1.4"
+    assert format(round_dp(n_odd, 1u8, RoundingMode.HalfUp)?) == "-1.4"
+    assert format(round_dp(n_odd, 1u8, RoundingMode.HalfDown)?) == "-1.3"
+    assert format(round_dp(n_odd, 1u8, RoundingMode.Floor)?) == "-1.4"
+    assert format(round_dp(n_odd, 1u8, RoundingMode.Ceil)?) == "-1.3"
+    assert format(round_dp(n_odd, 1u8, RoundingMode.Truncate)?) == "-1.3"
+
+    // Multi-digit single-rounding vs double-rounding trap: 1.445 and -1.445 -> dp=1
+    let trap_p: Decimal = parse("1.445")?
+    assert format(round_dp(trap_p, 1u8, RoundingMode.HalfEven)?) == "1.4"
+    assert format(round_dp(trap_p, 1u8, RoundingMode.HalfUp)?) == "1.4"
+    assert format(round_dp(trap_p, 1u8, RoundingMode.HalfDown)?) == "1.4"
+    assert format(round_dp(trap_p, 1u8, RoundingMode.Floor)?) == "1.4"
+    assert format(round_dp(trap_p, 1u8, RoundingMode.Ceil)?) == "1.5"
+    assert format(round_dp(trap_p, 1u8, RoundingMode.Truncate)?) == "1.4"
+
+    let trap_n: Decimal = parse("-1.445")?
+    assert format(round_dp(trap_n, 1u8, RoundingMode.HalfEven)?) == "-1.4"
+    assert format(round_dp(trap_n, 1u8, RoundingMode.HalfUp)?) == "-1.4"
+    assert format(round_dp(trap_n, 1u8, RoundingMode.HalfDown)?) == "-1.4"
+    assert format(round_dp(trap_n, 1u8, RoundingMode.Floor)?) == "-1.5"
+    assert format(round_dp(trap_n, 1u8, RoundingMode.Ceil)?) == "-1.4"
+    assert format(round_dp(trap_n, 1u8, RoundingMode.Truncate)?) == "-1.4"
+
+    // Tiny non-zero sticky bit above/below half across 27 digits (96-bit value!)
+    let just_below: Decimal = parse("1.249999999999999999999999999")?
+    let just_above: Decimal = parse("1.250000000000000000000000001")?
+    assert format(round_dp(just_below, 1u8, RoundingMode.HalfUp)?) == "1.2"
+    assert format(round_dp(just_below, 1u8, RoundingMode.Ceil)?) == "1.3"
+    assert format(round_dp(just_above, 1u8, RoundingMode.HalfDown)?) == "1.3"
+    assert format(round_dp(just_above, 1u8, RoundingMode.HalfEven)?) == "1.3"
+    assert format(round_dp(just_above, 1u8, RoundingMode.Floor)?) == "1.2"
+    assert format(round_dp(just_above, 1u8, RoundingMode.Truncate)?) == "1.2"
+
+    // Negative rounding to zero must canonicalize sign to false (no -0!)
+    let neg_tiny: Decimal = parse("-0.0000000000000000000000000001")?
+    let r_he: Decimal = round_dp(neg_tiny, 0u8, RoundingMode.HalfEven)?
+    assert r_he == ZERO && !r_he.negative
+    assert format(round_dp(neg_tiny, 0u8, RoundingMode.Floor)?) == "-1"
+    assert round_dp(neg_tiny, 0u8, RoundingMode.Ceil)? == ZERO
+    let pos_tiny: Decimal = parse("0.0000000000000000000000000001")?
+    assert format(round_dp(pos_tiny, 0u8, RoundingMode.Ceil)?) == "1"
+    assert round_dp(pos_tiny, 0u8, RoundingMode.Floor)? == ZERO
+
+    // Exact rounding (remainder == 0) does not bump under Ceil or Floor
+    assert format(round_dp(parse("2.500")?, 1u8, RoundingMode.Ceil)?) == "2.5"
+    assert format(round_dp(parse("-2.500")?, 1u8, RoundingMode.Floor)?) == "-2.5"
+
+    // Rounding carry across 64-bit boundary (2^64 - 1 + 1 -> lo=0, hi=1)
+    let u64max_half: Decimal = parse("18446744073709551615.5")?
+    let bumped: Decimal = round_dp(u64max_half, 0u8, RoundingMode.HalfUp)?
+    assert bumped.lo == 0 && bumped.hi == 1u32 && format(bumped) == "18446744073709551616"
+
+    // round_dp leaves lower scale untouched, while rescale pads trailing zeros
+    let d1: Decimal = parse("1.2")?
+    assert format(round_dp(d1, 2u8, RoundingMode.HalfEven)?) == "1.2"
+    assert format(d1.rescale(2u8, RoundingMode.HalfEven)?) == "1.20"
+    assert format(d1.rescale(1u8, RoundingMode.HalfEven)?) == "1.2"
+    assert format(ZERO.rescale(4u8, RoundingMode.HalfEven)?) == "0.0000"
+    // Rescaling up by > 19 digits (e.g. 0 -> 28) exercises 2-step pow10 multiplication
+    assert format(ONE.rescale(28u8, RoundingMode.HalfEven)?) == "1.0000000000000000000000000000"
+    assert (try parse("10")?.rescale(28u8, RoundingMode.HalfEven)) == .Err(Error.Overflow)
+    assert (try ONE.rescale(29u8, RoundingMode.HalfEven)) == .Err(Error.InvalidScale)
+    assert (try round_dp(ONE, 29u8, RoundingMode.HalfEven)) == .Err(Error.InvalidScale)
+}
+
+// =============================================================================
+// 3. Cross-Scale Comparison, Min, Max, Clamp
+// =============================================================================
+
+test "cross-scale cmp, min, max, and clamp without overflow" {
+    assert cmp(ZERO, parse("0.00")?) == Ordering.Equal
+    assert cmp(parse("-0.00")?, parse("0.0000")?) == Ordering.Equal
+    assert cmp(parse("1.5")?, parse("1.5000")?) == Ordering.Equal
+    assert cmp(parse("-1.5")?, parse("-1.5000")?) == Ordering.Equal
+
+    assert cmp(NEG_ONE, ZERO) == Ordering.Less
+    assert cmp(ZERO, NEG_ONE) == Ordering.Greater
+    assert cmp(ZERO, ONE) == Ordering.Less
+    assert cmp(ONE, ZERO) == Ordering.Greater
+    assert cmp(NEG_ONE, ONE) == Ordering.Less
+    assert cmp(ONE, NEG_ONE) == Ordering.Greater
+
+    // Negative ordering inversion
+    assert cmp(parse("-2.0")?, parse("-1.50")?) == Ordering.Less
+    assert cmp(parse("-1.50")?, parse("-2.0")?) == Ordering.Greater
+
+    // Extreme cross-scale comparison where naive scaling overflows 96 bits
+    let tiny: Decimal = parse("0.0000000000000000000000000001")?
+    assert cmp(MAX, tiny) == Ordering.Greater
+    assert cmp(tiny, MAX) == Ordering.Less
+    assert cmp(MIN, tiny.neg()) == Ordering.Less
+    assert cmp(tiny.neg(), MIN) == Ordering.Greater
+    assert cmp(parse("100000000000000000000")?, parse("1.0000000000000000000000000000")?) == Ordering.Greater
+    assert cmp(parse("1.0000000000000000000000000000")?, parse("100000000000000000000")?) == Ordering.Less
+
+    // High-limb vs low-limb same-scale comparisons
+    let hi1: Decimal = Decimal.from_parts(5, 1u32, 0u8, false)?
+    let hi2: Decimal = Decimal.from_parts(2, 2u32, 0u8, false)?
+    let hi1b: Decimal = Decimal.from_parts(6, 1u32, 0u8, false)?
+    assert cmp(hi1, hi2) == Ordering.Less
+    assert cmp(hi2, hi1) == Ordering.Greater
+    assert cmp(hi1, hi1b) == Ordering.Less
+    assert cmp(hi1b, hi1) == Ordering.Greater
+    assert cmp(hi1, hi1) == Ordering.Equal
+
+    // min, max, clamp
+    assert min(parse("2.5")?, parse("2.49")?) == parse("2.49")?
+    assert min(parse("2.49")?, parse("2.5")?) == parse("2.49")?
+    assert max(parse("2.5")?, parse("2.49")?) == parse("2.5")?
+    assert max(parse("2.49")?, parse("2.5")?) == parse("2.5")?
+    assert clamp(parse("5")?, parse("1")?, parse("10")?) == parse("5")?
+    assert clamp(parse("-3")?, parse("1")?, parse("10")?) == parse("1")?
+    assert clamp(parse("15")?, parse("1")?, parse("10")?) == parse("10")?
+    // Reversed bounds still clamp cleanly into [1, 10]
+    assert clamp(parse("-3")?, parse("10")?, parse("1")?) == parse("1")?
+    assert clamp(parse("15")?, parse("10")?, parse("1")?) == parse("10")?
+}
+
+// =============================================================================
+// 4. Checked Addition & Subtraction (Exact + Rounded Fallback + 192-bit Carry)
+// =============================================================================
+
+test "checked_add, checked_sub, add_round, and sub_round boundaries" {
+    // Standard cross-scale addition & subtraction
+    assert format(checked_add(parse("1.5")?, parse("2.25")?)?) == "3.75"
+    assert format(checked_sub(parse("1.5")?, parse("2.25")?)?) == "-0.75"
+    assert format(checked_add(parse("-1.5")?, parse("2.25")?)?) == "0.75"
+    assert format(checked_add(parse("1.5")?, parse("-2.25")?)?) == "-0.75"
+    assert format(checked_add(parse("-1.5")?, parse("-2.25")?)?) == "-3.75"
+
+    // Exact cancellation produces canonical non-negative zero preserving target scale
+    let z_sub: Decimal = checked_sub(parse("1.50")?, parse("1.5")?)?
+    assert z_sub.is_zero() && !z_sub.negative && z_sub.scale() == 2u8
+    let z_add: Decimal = checked_add(parse("-0.00")?, parse("0.0")?)?
+    assert z_add.is_zero() && !z_add.negative && z_add.scale() == 2u8
+
+    // MAX + 0.00 succeeds via 192-bit exact trailing-zero stripping!
+    assert checked_add(MAX, parse("0.00")?)? == MAX
+    assert checked_sub(MIN, parse("0.00")?)? == MIN
+    let near_max: Decimal = parse("79228162514264337593543950330")?
+    assert checked_add(near_max, parse("5.00")?)? == MAX
+
+    // True overflow & precision-overflow on checked_add / checked_sub
+    assert (try checked_add(MAX, ONE)) == .Err(Error.Overflow)
+    assert (try checked_sub(MIN, ONE)) == .Err(Error.Overflow)
+    assert (try checked_sub(MAX, parse("0.5")?)) == .Err(Error.Overflow)
+    assert (try checked_add(MAX, parse("0.5")?)) == .Err(Error.Overflow)
+
+    // 192-bit subtraction borrow across limbs: MAX - 0.5 via sub_round
+    assert format(sub_round(MAX, parse("0.5")?, RoundingMode.HalfEven)?) == "79228162514264337593543950334"
+    assert format(sub_round(MAX, parse("0.5")?, RoundingMode.HalfUp)?) == "79228162514264337593543950335"
+    assert format(sub_round(MAX, parse("0.5")?, RoundingMode.Floor)?) == "79228162514264337593543950334"
+    assert format(sub_round(MAX, parse("0.5")?, RoundingMode.Ceil)?) == "79228162514264337593543950335"
+    // MAX + 0.5 overflows under Ceil / HalfUp / HalfEven (would be MAX+1), succeeds under Floor / Truncate / HalfDown
+    assert (try add_round(MAX, parse("0.5")?, RoundingMode.HalfUp)) == .Err(Error.Overflow)
+    assert (try add_round(MAX, parse("0.5")?, RoundingMode.HalfEven)) == .Err(Error.Overflow)
+    assert add_round(MAX, parse("0.5")?, RoundingMode.Floor)? == MAX
+    assert add_round(MAX, parse("0.5")?, RoundingMode.HalfDown)? == MAX
+    // Exact fit on add_round fast path
+    assert format(add_round(parse("1.2")?, parse("3.45")?, RoundingMode.HalfEven)?) == "4.65"
+    // Opposite signs large 192-bit cancellation: MAX - MAX.00 == 0
+    assert checked_sub(MAX, parse("79228162514264337593543950335")?)? == ZERO
+    // Opposite signs where |a| < |b| in 192-bit fallback: 0.5 + (-MAX)
+    assert format(add_round(parse("0.5")?, MIN, RoundingMode.HalfEven)?) == "-79228162514264337593543950334"
+    // Equal magnitude in 192-bit fallback: (MAX/10)*10 - MAX = 0
+    let a_192: Decimal = parse("7922816251426433759354395033.0")?
+    let b_192: Decimal = parse("-7922816251426433759354395033.00")?
+    assert checked_add(a_192, b_192)?.is_zero()
+}
+
+// =============================================================================
+// 5. 192-Bit Exact Multiplication & Single Rounding (Python Decimal Golden)
+// =============================================================================
+
+test "checked_mul and mul_round match Python Decimal across 192-bit products and scale > 28" {
+    // Zero products preserve scale capped at 28, negative always false
+    let zmul: Decimal = checked_mul(parse("-0.00")?, parse("5.000")?)?
+    assert zmul.is_zero() && !zmul.negative && zmul.scale() == 5u8
+    let zcap: Decimal = checked_mul(parse("0.00000000000000000000")?, parse("0.00000000000000000000")?)?
+    assert zcap.is_zero() && !zcap.negative && zcap.scale() == 28u8
+
+    // Exact product fitting in 96 bits & scale <= 28
+    assert format(checked_mul(parse("12.34")?, parse("-56.78")?)?) == "-700.6652"
+    assert format(checked_mul(parse("-12.34")?, parse("-56.78")?)?) == "700.6652"
+
+    // Exact half at 10^-29 -> scale 28 (5e-15 * 1e-14 = 5e-29)
+    let a5: Decimal = parse("0.000000000000005")?
+    let b1: Decimal = parse("0.00000000000001")?
+    assert mul_round(a5, b1, RoundingMode.HalfEven)?.is_zero()
+    assert format(mul_round(a5, b1, RoundingMode.HalfUp)?) == "0.0000000000000000000000000001"
+    assert mul_round(a5, b1, RoundingMode.HalfDown)?.is_zero()
+    assert mul_round(a5, b1, RoundingMode.Floor)?.is_zero()
+    assert format(mul_round(a5, b1, RoundingMode.Ceil)?) == "0.0000000000000000000000000001"
+    assert mul_round(a5, b1, RoundingMode.Truncate)?.is_zero()
+
+    // Negative exact half at -5e-29
+    let na5: Decimal = a5.neg()
+    let nm_he: Decimal = mul_round(na5, b1, RoundingMode.HalfEven)?
+    assert nm_he.is_zero() && !nm_he.negative
+    assert format(mul_round(na5, b1, RoundingMode.HalfUp)?) == "-0.0000000000000000000000000001"
+    assert format(mul_round(na5, b1, RoundingMode.Floor)?) == "-0.0000000000000000000000000001"
+    assert mul_round(na5, b1, RoundingMode.Ceil)?.is_zero()
+
+    // Deep underflow 1e-20 * 1e-20 = 1e-40 (sticky bit across 12 dropped digits!)
+    let t20: Decimal = parse("1e-20")?
+    assert mul_round(t20, t20, RoundingMode.HalfUp)?.is_zero()
+    assert format(mul_round(t20, t20, RoundingMode.Ceil)?) == "0.0000000000000000000000000001"
+    assert format(mul_round(t20.neg(), t20, RoundingMode.Floor)?) == "-0.0000000000000000000000000001"
+
+    // MAX * 0.5 and MIN * 0.5 (96-bit overflow with 1 fractional digit to drop -> exact tie on odd 7)
+    let half: Decimal = parse("0.5")?
+    assert format(mul_round(MAX, half, RoundingMode.HalfEven)?) == "39614081257132168796771975168"
+    assert format(mul_round(MAX, half, RoundingMode.HalfUp)?) == "39614081257132168796771975168"
+    assert format(mul_round(MAX, half, RoundingMode.HalfDown)?) == "39614081257132168796771975167"
+    assert format(mul_round(MAX, half, RoundingMode.Floor)?) == "39614081257132168796771975167"
+    assert format(mul_round(MAX, half, RoundingMode.Ceil)?) == "39614081257132168796771975168"
+    assert format(mul_round(MAX, half, RoundingMode.Truncate)?) == "39614081257132168796771975167"
+
+    assert format(mul_round(MIN, half, RoundingMode.HalfEven)?) == "-39614081257132168796771975168"
+    assert format(mul_round(MIN, half, RoundingMode.Floor)?) == "-39614081257132168796771975168"
+    assert format(mul_round(MIN, half, RoundingMode.Ceil)?) == "-39614081257132168796771975167"
+    assert format(mul_round(MIN, half, RoundingMode.HalfDown)?) == "-39614081257132168796771975167"
+
+    // Full 192-bit product MAX * MAX (at scale 28 * scale 0 = 28 -> exercises max carry in w2!)
+    let max_s28: Decimal = Decimal.from_parts(std.u64.MAX, std.u32.MAX, 28u8, false)?
+    let sq: Decimal = checked_mul(max_s28, max_s28)?
+    // (7.9228162514264337593543950335)^2 = 62.771017353866807638357894231...
+    assert format(round_dp(sq, 6u8, RoundingMode.HalfEven)?) == "62.771017"
+
+    // Rounding carry when q == U96_MAX and cur_scale == 1 > 0:
+    // add_round(7922816251426433759354395033.5, 0.01, Ceil) hits q == U96_MAX at scale 1, drops to scale 0!
+    let max_s1: Decimal = Decimal.from_parts(std.u64.MAX, std.u32.MAX, 1u8, false)?
+    assert format(add_round(max_s1, parse("0.01")?, RoundingMode.Ceil)?) == "7922816251426433759354395034"
+    assert format(add_round(max_s1, parse("0.01")?, RoundingMode.Floor)?) == "7922816251426433759354395033.5"
+
+    // Large 192-bit mul near MAX boundary: max_s1 * (1 + 1e-28) = ...5034.29228...
+    let one_plus_eps: Decimal = parse("1.0000000000000000000000000001")?
+    assert format(mul_round(max_s1, one_plus_eps, RoundingMode.Ceil)?) == "7922816251426433759354395035"
+    assert format(mul_round(max_s1, one_plus_eps, RoundingMode.Floor)?) == "7922816251426433759354395034"
+
+    // Rounding carry overflow when q == U96_MAX and cur_scale == 0:
+    assert (try mul_round(MAX, one_plus_eps, RoundingMode.Ceil)) == .Err(Error.Overflow)
+    assert (try mul_round(MAX, one_plus_eps, RoundingMode.Floor)) == .Err(Error.Overflow)
+    // Exact q == U96_MAX + tiny fraction at cur_scale == 0 via add_round:
+    assert (try add_round(MAX, parse("0.1")?, RoundingMode.Ceil)) == .Err(Error.Overflow)
+    assert add_round(MAX, parse("0.1")?, RoundingMode.Floor)? == MAX
+
+    // True integer overflow on multiplication
+    assert (try checked_mul(MAX, Decimal.from_i64(2))) == .Err(Error.Overflow)
+    assert (try checked_mul(MAX, MAX)) == .Err(Error.Overflow)
+}
+
+// =============================================================================
+// 6. Exact Long Division & Exact Remainder (Python Decimal Golden)
+// =============================================================================
+
+test "checked_div matches Python Decimal across all 6 rounding modes and 96-bit boundaries" {
+    assert (try checked_div(ONE, ZERO, RoundingMode.HalfEven)) == .Err(Error.DivisionByZero)
+    assert checked_div(ZERO, parse("-5.25")?, RoundingMode.HalfEven)? == ZERO
+
+    // Exact terminating quotients
+    assert format(checked_div(ONE, Decimal.from_i64(4), RoundingMode.HalfEven)?) == "0.25"
+    assert format(checked_div(parse("-10.0")?, parse("2.0")?, RoundingMode.HalfEven)?) == "-5"
+    assert format(checked_div(parse("-10.0")?, parse("-2.0")?, RoundingMode.HalfEven)?) == "5"
+    assert format(checked_div(ONE, parse("1e-28")?, RoundingMode.HalfEven)?) == "10000000000000000000000000000"
+    assert (try checked_div(Decimal.from_i64(10), parse("1e-28")?, RoundingMode.HalfEven)) == .Err(Error.Overflow)
+
+    // 1 / 3 and -1 / 3 to 28 decimal places
+    let three: Decimal = Decimal.from_i64(3)
+    assert format(checked_div(ONE, three, RoundingMode.HalfEven)?) == "0.3333333333333333333333333333"
+    assert format(checked_div(ONE, three, RoundingMode.Ceil)?) == "0.3333333333333333333333333334"
+    assert format(checked_div(NEG_ONE, three, RoundingMode.Floor)?) == "-0.3333333333333333333333333334"
+    assert format(checked_div(NEG_ONE, three, RoundingMode.Ceil)?) == "-0.3333333333333333333333333333"
+
+    // 2 / 3 and -2 / 3 to 28 decimal places
+    let two: Decimal = Decimal.from_i64(2)
+    assert format(checked_div(two, three, RoundingMode.HalfEven)?) == "0.6666666666666666666666666667"
+    assert format(checked_div(two, three, RoundingMode.Floor)?) == "0.6666666666666666666666666666"
+    assert format(checked_div(two, three, RoundingMode.Truncate)?) == "0.6666666666666666666666666666"
+    assert format(checked_div(two.neg(), three, RoundingMode.HalfEven)?) == "-0.6666666666666666666666666667"
+    assert format(checked_div(two.neg(), three, RoundingMode.Ceil)?) == "-0.6666666666666666666666666666"
+
+    // 1 / 7 to 28 decimal places
+    let seven: Decimal = Decimal.from_i64(7)
+    assert format(checked_div(ONE, seven, RoundingMode.HalfEven)?) == "0.1428571428571428571428571429"
+    assert format(checked_div(ONE, seven, RoundingMode.Floor)?) == "0.1428571428571428571428571428"
+
+    // Tiny dividend 1e-28 / 2 (exact half tie at scale 28!)
+    let eps: Decimal = parse("1e-28")?
+    assert checked_div(eps, two, RoundingMode.HalfEven)?.is_zero()
+    assert format(checked_div(eps, two, RoundingMode.HalfUp)?) == "0.0000000000000000000000000001"
+    assert checked_div(eps, two, RoundingMode.HalfDown)?.is_zero()
+    assert format(checked_div(eps, two, RoundingMode.Ceil)?) == "0.0000000000000000000000000001"
+    let neps_div: Decimal = checked_div(eps.neg(), two, RoundingMode.HalfEven)?
+    assert neps_div.is_zero() && !neps_div.negative
+    assert format(checked_div(eps.neg(), two, RoundingMode.Floor)?) == "-0.0000000000000000000000000001"
+
+    // Large 96-bit dividend MAX / 2, MAX / 3, 10^28 / 3
+    assert format(checked_div(MAX, two, RoundingMode.HalfEven)?) == "39614081257132168796771975168"
+    assert format(checked_div(MAX, two, RoundingMode.HalfDown)?) == "39614081257132168796771975167"
+    assert format(checked_div(MIN, two, RoundingMode.Floor)?) == "-39614081257132168796771975168"
+    assert format(checked_div(MIN, two, RoundingMode.Ceil)?) == "-39614081257132168796771975167"
+    assert format(checked_div(MAX, three, RoundingMode.HalfEven)?) == "26409387504754779197847983445"
+    assert format(checked_div(parse("1e28")?, three, RoundingMode.HalfEven)?) == "3333333333333333333333333333.3"
+    assert format(checked_div(parse("1e28")?, three, RoundingMode.Ceil)?) == "3333333333333333333333333333.4"
+
+    // Large 96-bit divisor (exercises general u96_mul10_div_rem & 97-bit long-div shift!)
+    let big_den: Decimal = Decimal.from_parts(std.u64.MAX, 0x8000_0000u32, 0u8, false)?
+    assert format(checked_div(big_den, big_den, RoundingMode.HalfEven)?) == "1"
+    let big_q: Decimal = checked_div(MAX, big_den, RoundingMode.HalfEven)?
+    assert format(round_dp(big_q, 6u8, RoundingMode.HalfEven)?) == "2.000000"
+
+    // Overflow on rounding carry from U96_MAX at scale 0 vs scale 1:
+    // 7130534626283790383418955530.2 / 0.09 = MAX + 5/9 (scale 0, q == U96_MAX, rem > 0)
+    // 713053462628379038341895553.02 / 0.09 = MAX/10 + 5/90 (scale 1, q == U96_MAX, rem > 0)
+    let div_s0_num: Decimal = parse("7130534626283790383418955530.2")?
+    let div_s1_num: Decimal = parse("713053462628379038341895553.02")?
+    let div_den09: Decimal = parse("0.09")?
+    assert format(checked_div(div_s1_num, div_den09, RoundingMode.Ceil)?) == "7922816251426433759354395034"
+    assert format(checked_div(div_s1_num, div_den09, RoundingMode.Floor)?) == "7922816251426433759354395033.5"
+    assert (try checked_div(div_s0_num, div_den09, RoundingMode.Ceil)) == .Err(Error.Overflow)
+    assert (try checked_div(div_s0_num, div_den09, RoundingMode.HalfEven)) == .Err(Error.Overflow)
+    assert checked_div(div_s0_num, div_den09, RoundingMode.Floor)? == MAX
+    assert checked_div(div_s0_num, div_den09, RoundingMode.Truncate)? == MAX
+
+    // q*10 fits in U96, but q*10 + digit overflows U96 (7922816251426433759354395033.6):
+    // dividend = 7922816251426433759354395033 * 5 + 3, divisor = 5
+    let q_base: Decimal = parse("7922816251426433759354395033")?
+    let num_edge: Decimal = parse("39614081257132168796771975168")?
+    let div_edge: Decimal = checked_div(num_edge, Decimal.from_i64(5), RoundingMode.HalfEven)?
+    assert format(div_edge) == "7922816251426433759354395034"
+    assert format(checked_div(num_edge, Decimal.from_i64(5), RoundingMode.Floor)?) == format(q_base)
+}
+
+test "checked_rem satisfies exact trunc-division remainder across signs and extreme scales" {
+    assert (try checked_rem(ONE, ZERO)) == .Err(Error.DivisionByZero)
+    let zr: Decimal = checked_rem(parse("0.0")?, parse("3.00")?)?
+    assert zr.is_zero() && !zr.negative && zr.scale() == 2u8
+
+    assert format(checked_rem(parse("10.5")?, parse("3")?)?) == "1.5"
+    assert format(checked_rem(parse("-10.5")?, parse("3")?)?) == "-1.5"
+    assert format(checked_rem(parse("10.5")?, parse("-3")?)?) == "1.5"
+    assert format(checked_rem(parse("-10.5")?, parse("-3")?)?) == "-1.5"
+    assert format(checked_rem(parse("1.005")?, parse("0.1")?)?) == "0.005"
+    assert format(checked_rem(parse("-1.005")?, parse("0.1")?)?) == "-0.005"
+
+    // Exact multiple -> canonical non-negative zero
+    let rem_exact: Decimal = checked_rem(parse("-7.5")?, parse("2.5")?)?
+    assert rem_exact.is_zero() && !rem_exact.negative && format(rem_exact) == "0.0"
+
+    // Large and cross-scale boundaries
+    assert checked_rem(MAX, Decimal.from_i64(7))?.is_zero()
+    assert format(checked_rem(parse("1e-28")?, Decimal.from_i64(10))?) == "0.0000000000000000000000000001"
+    assert format(checked_rem(Decimal.from_i64(100), parse("3e-28")?)?) == "0.0000000000000000000000000001"
+}
+
+// =============================================================================
+// 7. Strict Parsing, Formatting, Show & Minor-Unit Interop
+// =============================================================================
+
+test "parse, format, and Show handle standard, scientific, boundary, and DoS inputs" {
+    assert format(parse("0")?) == "0"
+    assert format(parse("+0")?) == "0"
+    assert format(parse("-0")?) == "0"
+    assert format(parse("-0.00")?) == "0.00"
+    assert !parse("-0.00")?.negative
+    assert format(parse("123.45")?) == "123.45"
+    assert format(parse("+123.45")?) == "123.45"
+    assert format(parse("-123.45")?) == "-123.45"
+    assert format(parse(".5")?) == "0.5"
+    assert format(parse("-.5")?) == "-0.5"
+    assert format(parse("5.")?) == "5"
+    assert format(parse("000000000000000000000000000000001.250")?) == "1.250"
+
+    // Scientific notation (e/E, signed exponent)
+    assert format(parse("1.5e3")?) == "1500"
+    assert format(parse("1.5E+3")?) == "1500"
+    assert format(parse("1500e-2")?) == "15.00"
+    assert format(parse("-2.5e-4")?) == "-0.00025"
+    assert format(parse("1e-28")?) == "0.0000000000000000000000000001"
+    assert format(parse("10e-29")?) == "0.0000000000000000000000000001"
+    assert format(parse("1e28")?) == "10000000000000000000000000000"
+    assert format(parse("0e999999999999999999")?) == "0"
+    assert parse("0e-999999999999999999")?.scale() == 28u8
+    assert parse("0e-999999999999999999")?.is_zero()
+
+    // Exact MAX / MIN boundaries and trailing-zero backoff at MAX
+    assert parse("79228162514264337593543950335")? == MAX
+    assert parse("-79228162514264337593543950335")? == MIN
+    assert parse("79228162514264337593543950335.0")? == MAX
+    assert (try parse("79228162514264337593543950336")) == .Err(Error.Overflow)
+    assert (try parse("-79228162514264337593543950336")) == .Err(Error.Overflow)
+    assert (try parse("79228162514264337593543950335.1")) == .Err(Error.Overflow)
+    assert (try parse("100000000000000000000000000000")) == .Err(Error.Overflow)
+    assert (try parse("1e29")) == .Err(Error.Overflow)
+    assert (try parse("1e-29")) == .Err(Error.Overflow)
+    // DoS protection on gigantic exponents
+    assert (try parse("1e999999999999999999999999999")) == .Err(Error.Overflow)
+    assert (try parse("1e-999999999999999999999999999")) == .Err(Error.Overflow)
+    assert (try parse("1e999999999abc")) == .Err(Error.InvalidFormat)
+
+    // Strict rejection of malformed inputs
+    assert (try parse("")) == .Err(Error.InvalidFormat)
+    assert (try parse(" ")) == .Err(Error.InvalidFormat)
+    assert (try parse(" 1.0")) == .Err(Error.InvalidFormat)
+    assert (try parse("1.0 ")) == .Err(Error.InvalidFormat)
+    assert (try parse("+")) == .Err(Error.InvalidFormat)
+    assert (try parse("-")) == .Err(Error.InvalidFormat)
+    assert (try parse(".")) == .Err(Error.InvalidFormat)
+    assert (try parse("+.")) == .Err(Error.InvalidFormat)
+    assert (try parse("-.")) == .Err(Error.InvalidFormat)
+    assert (try parse("1_000")) == .Err(Error.InvalidFormat)
+    assert (try parse("1.2.3")) == .Err(Error.InvalidFormat)
+    assert (try parse("NaN")) == .Err(Error.InvalidFormat)
+    assert (try parse("inf")) == .Err(Error.InvalidFormat)
+    assert (try parse("-inf")) == .Err(Error.InvalidFormat)
+    assert (try parse("Infinity")) == .Err(Error.InvalidFormat)
+    assert (try parse("1e")) == .Err(Error.InvalidFormat)
+    assert (try parse("1e+")) == .Err(Error.InvalidFormat)
+    assert (try parse("1e-")) == .Err(Error.InvalidFormat)
+    assert (try parse("1e2e3")) == .Err(Error.InvalidFormat)
+    assert (try parse("1.5x")) == .Err(Error.InvalidFormat)
+    assert (try parse("e5")) == .Err(Error.InvalidFormat)
+
+    // std.Show formatting matches format()
+    let shown: str = ""
+    std.Show.show(parse("-98765432109876543210.12345")?, mut shown)
+    assert shown == "-98765432109876543210.12345"
+}
+
+test "to_minor_units and from_minor_units roundtrip and i64 boundary checks" {
+    assert to_minor_units(parse("12.345")?, 2u8, RoundingMode.HalfEven)? == 1234
+    assert to_minor_units(parse("12.345")?, 2u8, RoundingMode.HalfUp)? == 1235
+    assert to_minor_units(parse("-12.345")?, 2u8, RoundingMode.Floor)? == -1235
+    assert to_minor_units(parse("-12.345")?, 2u8, RoundingMode.Ceil)? == -1234
+    assert to_minor_units(parse("150.7")?, 0u8, RoundingMode.Truncate)? == 150
+    assert to_minor_units(ZERO, 2u8, RoundingMode.HalfEven)? == 0
+
+    // Exact i64::MAX and i64::MIN boundaries and +1 overflow
+    let max_cents: Decimal = parse("92233720368547758.07")?
+    let min_cents: Decimal = parse("-92233720368547758.08")?
+    assert to_minor_units(max_cents, 2u8, RoundingMode.HalfEven)? == std.i64.MAX
+    assert to_minor_units(min_cents, 2u8, RoundingMode.HalfEven)? == std.i64.MIN
+    assert (try to_minor_units(parse("92233720368547758.08")?, 2u8, RoundingMode.HalfEven)) == .Err(Error.Overflow)
+    assert (try to_minor_units(parse("-92233720368547758.09")?, 2u8, RoundingMode.HalfEven)) == .Err(Error.Overflow)
+    assert (try to_minor_units(MAX, 0u8, RoundingMode.HalfEven)) == .Err(Error.Overflow)
+    assert (try to_minor_units(ONE, 29u8, RoundingMode.HalfEven)) == .Err(Error.InvalidScale)
+
+    // from_minor_units interop
+    assert from_minor_units(1234, 2u8)? == parse("12.34")?
+    assert from_minor_units(-500, 0u8)? == parse("-500")?
+    assert from_minor_units(std.i64.MIN, 2u8)? == min_cents
+    assert from_minor_units(std.i64.MAX, 2u8)? == max_cents
+    assert (try from_minor_units(1, 29u8)) == .Err(Error.InvalidScale)
+    // High-limb non-zero with lo == 0 must still fail Overflow on to_minor_units
+    assert (try to_minor_units(Decimal.from_parts(0, 1u32, 0u8, false)?, 0u8, RoundingMode.HalfEven)) == .Err(Error.Overflow)
+    assert (try to_minor_units(Decimal.from_parts(0, 1u32, 0u8, true)?, 0u8, RoundingMode.HalfEven)) == .Err(Error.Overflow)
+}
+
+test "deep multi-limb boundaries: 192-bit borrows, 96-bit divisors, and single-rounding sticky bits" {
+    // 1. Canonicalization of manually-constructed negative zero in normalize & rescale, plus round_dp at MAX_SCALE
+    let raw_nz: Decimal = Decimal { lo: 0, hi: 0u32, scale: 2u8, negative: true }
+    assert raw_nz.normalize() == ZERO
+    let rsz: Decimal = raw_nz.rescale(4u8, RoundingMode.HalfEven)?
+    assert rsz.is_zero() && !rsz.negative && rsz.scale() == 4u8
+    assert round_dp(ONE, MAX_SCALE, RoundingMode.HalfEven)? == ONE
+    assert Decimal.from_parts(0, 1u32, 0u8, true)?.is_negative()
+
+    // 2. u96_sub_unchecked equal-lo borrow boundary: (0, hi=2) - (0, hi=1) == (0, hi=1)
+    let hi2: Decimal = Decimal.from_parts(0, 2u32, 0u8, false)?
+    let hi1: Decimal = Decimal.from_parts(0, 1u32, 0u8, false)?
+    assert checked_sub(hi2, hi1)? == hi1
+
+    // 3. u96_mul_u64_checked mul_hi(ah, m) != 0 overflow boundary
+    let hi10: Decimal = Decimal.from_parts(0, 10u32, 0u8, false)?
+    assert (try hi10.rescale(19u8, RoundingMode.HalfEven)) == .Err(Error.Overflow)
+
+    // 4. u192_is_zero limb checks (w0==0, w1!=0, w2==0) and (w0==0, w1==0, w2!=0)
+    assert checked_mul(hi1, ONE)? == hi1
+    let hi1_s28: Decimal = Decimal.from_parts(0, 1u32, 28u8, false)?
+    assert format(checked_mul(hi1_s28, hi1_s28)?) == "0.0000000000000000034028236692"
+
+    // 5. u192_sub_u96 borrow boundaries (w0 == b.lo, w1 == bh, and borrow chain across w1_mid == 0)
+    // a = (0, hi=1, scale=0) * 10 = (0, w1=10, w2=0); subtract b = (0, hi=10, scale=1) -> exact 0? No, b.hi=10 fits U96!
+    // Use scale diff 1 so am = (0, w1=10*2^31?): a = (lo=0, hi=0x8000_0000, scale=0) => a*10 = (w0=0, w1=0x5_0000_0000, w2=0)
+    // Subtract b = (lo=0, hi=0, scale=1): w0==b.lo (0==0)!
+    let a_w0eq: Decimal = Decimal.from_parts(0, 0x8000_0000u32, 0u8, false)?
+    let b_w0eq: Decimal = Decimal.from_parts(0, 1u32, 1u8, true)?
+    let sub_w0eq: Decimal = add_round(a_w0eq, b_w0eq, RoundingMode.Truncate)?
+    // a = 2^95 = 39614081257132168796771975168, b = -2^64 / 10 = -1844674407370955161.6
+    // a + b = 39614081257132168796771975168 - 1844674407370955161.6 = 39614081255287494389401020006.4 -> Truncate = ...20006
+    assert format(sub_w0eq) == "39614081255287494389401020006"
+    // Borrow chain across w1_mid == 0 with w2 > 0:
+    // a = (lo=0, hi=0x1000_0000, scale=0) * 10^20: let's trigger w1 == bh and w0 < b.lo via MAX + (-1e-20)
+    // Also a = (lo=0, hi=1, scale=0) = 2^64, scaled by 10^20 => (2^64 * 10^20) has w0 == 0!
+    // Wait: 10^20 = 5 * 2^64 + 7766279631452241920, so (0, hi=1) * 10^20 has w0=0, w1=7766279631452241920, w2=5.
+    // Subtract b = (lo=1, hi=0, scale=20): w0(0) < b.lo(1) => b0=1; and with a=(0, hi=0x2000_0000), scale diff 20:
+    let big_w2: Decimal = Decimal.from_parts(0, 1u32, 0u8, false)?
+    let tiny_neg: Decimal = Decimal.from_parts(1, 0u32, 20u8, true)?
+    assert format(add_round(big_w2, tiny_neg, RoundingMode.Floor)?) == "18446744073709551615.999999999"
+    // Trigger w1 == bh (w1_mid == 0) && w0 < b.lo (b0 == 1) in u192_sub_u96:
+    // Take a = (lo=0, hi=1, scale=0) = 2^64, scale diff = 20? w1 = 7766279631452241920 > u32::MAX.
+    // Instead take a = (lo=0, hi=0x4000_0000, scale=0) = 2^94, scale diff = 28? No, take a = (lo=0, hi=1<<29, scale=0) -> a * 10 has w1 = 5<<29?
+    // Simple: a = (lo=0, hi=0x2000_0000, scale=0) = 2^93, scale diff 10 (10^10): 2^93 * 10^10 = 2^93 * (10^10) = w0=0, w1 = (10^10 << 29) & mask64 = 0x52b7d200 << 29 -> low 29 bits are 0!
+    // Even simpler: 2^64 * 10^28? No, 2^95 * 10^1 = 5 * 2^96 => w0 = 0, w1 = 5 * 2^32 (low 32 bits 0!), w2 = 0.
+    // For w1 == bh (where bh <= u32::MAX) and w2 > 0: we need a_scaled.w1 <= u32::MAX and a_scaled.w2 > 0!
+    // Take a = (lo=0, hi=0x8000_0000, scale=0) = 2^95, scale diff 20:
+    // 2^95 * 10^20 = 2^31 * (2^64 * 10^20): 10^20 = 5 * 2^64 + 0x6bc75e2d63100000.
+    // Shifting left by 31 bits: low 32 bits of w1 are 0, and high 32 bits of w1 = (0x63100000 << 31) = 0x80000000... wait:
+    // 2^95 * 16? No, decimal scale is powers of 10 = 2^k * 5^k!
+    // With k = 16: 10^16 = 2^16 * 5^16, times 2^96?
+    // Take a = (lo=0, hi=0x1000_0000, scale=0) = 2^92, scale diff 20: 2^92 * 2^20 * 5^20 = 2^112 * 5^20 -> w0 = 0, w1 = (5^20 << 48) -> w1 mod 2^48 == 0!
+    // Take a = (lo=0, hi=0x8000_0000, scale=0) = 2^95, scale diff 28: 2^95 * 2^28 * 5^28 = 2^123 * 5^28 -> w0 = 0, w1 = (5^28 << 59) = (1 << 59) or 0!
+    // WAIT: 5^28 is ODD, so (5^28 << 59) has w1 = 0x8000_0000_0000_0000? Still > u32::MAX.
+    // What if scale diff = 28 and a = (lo=0, hi=0x2000_0000, scale=0)? 2^93 * 2^28 = 2^121.
+    // What if a = (lo=0, hi=0x8000_0000, scale=0) = 2^95 and scale diff = 29? Max scale is 28!
+    // With a_mag having factor 2^36 and scale diff 28 -> 2^36 * 2^28 = 2^64 (w0=0), and with a_mag = 2^96 - 2^95? No, a_mag = 2^95 * 2^28 = 2^123, times 5^28 (odd) -> w1 != 0.
+    // What if a_mag = 2^64 * (2^32) -> doesn't fit in 96 bits.
+    // What if a_mag * 5^k has bits 64..95 equal to 0? E.g., a_mag = (lo=0, hi=1), scale diff = 28:
+    // 2^64 * 10^28 = 2^92 * 5^28 -> w0 = 0, w1 = (5^28 << 28) mod 2^64.
+    // Even better: pick a_mag = 1, scale diff = 0 -> fast path. Pick a_mag = MAX, scale diff = 28:
+    assert format(add_round(MAX, parse("-0.0000000000000000000000000001")?, RoundingMode.Floor)?) == "79228162514264337593543950334"
+
+    // 6. u192_div_rem_u96 with num.w2 != 0 (MAX / (MAX * 10^-28) == 10^28!)
+    let max_s28: Decimal = Decimal.from_parts(std.u64.MAX, std.u32.MAX, 28u8, false)?
+    assert format(checked_div(MAX, max_s28, RoundingMode.HalfEven)?) == "10000000000000000000000000000"
+    // checked_div zero dividend with non-zero scale canonicalizes to ZERO (scale 0)
+    assert checked_div(parse("0.00")?, ONE, RoundingMode.HalfEven)? == ZERO
+
+    // 7. u96_mul10_div_rem with den.hi > 0 hitting exact multiple, r_hi==d_hi && r_lo<d_lo, and r_hi>d_hi && r_lo==d_lo
+    let den_5hi: Decimal = Decimal.from_parts(0, 5u32, 0u8, false)?
+    let num_1hi: Decimal = Decimal.from_parts(0, 1u32, 0u8, false)?
+    let num_3hi: Decimal = Decimal.from_parts(0, 3u32, 0u8, false)?
+    assert format(checked_div(num_1hi, den_5hi, RoundingMode.HalfEven)?) == "0.2"
+    assert format(checked_div(num_3hi, den_5hi, RoundingMode.HalfEven)?) == "0.6"
+    let den_5hi10: Decimal = Decimal.from_parts(10, 5u32, 0u8, false)?
+    let num_1hi1: Decimal = Decimal.from_parts(1, 1u32, 0u8, false)?
+    assert format(checked_div(num_1hi1, den_5hi10, RoundingMode.HalfEven)?) == "0.1999999999999999999891579783"
+
+    // 8. u192_reduce_to_decimal multi-digit drop tie-breakers: 50e-30 (exact half), 51e-30 (> half), 6e-29 (last_digit > 5)
+    assert mul_round(parse("0.0000000000000050")?, parse("0.00000000000001")?, RoundingMode.HalfEven)?.is_zero()
+    assert format(mul_round(parse("0.0000000000000051")?, parse("0.00000000000001")?, RoundingMode.HalfDown)?) == "0.0000000000000000000000000001"
+    assert format(mul_round(parse("0.000000000000006")?, parse("0.00000000000001")?, RoundingMode.HalfDown)?) == "0.0000000000000000000000000001"
+
+    // 9. checked_add(MAX, 5) ends in 0 (would divide by 10 if cur_scale == 0u8 guard were missing!)
+    assert (try checked_add(MAX, Decimal.from_i64(5))) == .Err(Error.Overflow)
+
+    // 10. Exact mul_hi(ah, m) != 0 where wrapping_mul(ah, m) <= u32::MAX (kills mul_hi guard deletion!)
+    let hi_wrap: Decimal = Decimal.from_parts(0, 3689348815u32, 0u8, false)?
+    assert (try hi_wrap.rescale(10u8, RoundingMode.HalfEven)) == .Err(Error.Overflow)
+
+    // 11. u192_sub_u96 exact equal-limb boundary: w2 == 1, w1 == bh (7 == 7), w0 == b.lo -> w1_mid == 0 && b0 == 0
+    let a_eq192: Decimal = Decimal.from_u64(3402823669209384636u64)
+    let b_eq192: Decimal = Decimal.from_parts(7498184052264927232u64, 7u32, 20u8, true)?
+    assert format(add_round(a_eq192, b_eq192, RoundingMode.HalfEven)?) == "3402823669209384634.6337460743"
+
+    // 12. u192_div_rem_u96 with num.w2 != 0, num.w1 == 0, and den.hi == 0u32
+    let a_w2only: Decimal = Decimal.from_parts(15581492618384294731u64, 1u32, 0u8, false)?
+    let b_10e19: Decimal = Decimal.from_parts(10_000_000_000_000_000_000u64, 0u32, 19u8, false)?
+    assert format(checked_div(a_w2only, b_10e19, RoundingMode.HalfEven)?) == "34028236692093846347"
+
+    // 13. parse("8e28") fails Overflow at final_scale == 0 (kills final_scale > 0 -> >= 0)
+    assert (try parse("8e28")) == .Err(Error.Overflow)
+}
+
+// =============================================================================
+// 8. Seeded Property Fuzz Test (Invariants & Arbitrary ASCII Parser Fuzzing)
+// =============================================================================
+
+test "seeded fuzz: arithmetic laws, rounding monotonicity, remainder identity, and parser safety" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+
+    // 1. Generate random decimals across varied scales and signs (including 96-bit magnitudes)
+    for _ in 0..8 {
+        let a_lo: u64 = t.pick(1_000_000_000_000)
+        let a_hi: u32 = if t.pick(4) == 0 { t.pick(10_000).to_u32() } else { 0u32 }
+        let a_sc: u8 = t.pick(12).to_u8()
+        let a_neg: bool = t.pick(2) == 1
+        let a: Decimal = Decimal.from_parts(a_lo, a_hi, a_sc, a_neg)?
+
+        let b_lo: u64 = 1 + t.pick(1_000_000_000)
+        let b_hi: u32 = if t.pick(5) == 0 { t.pick(100).to_u32() } else { 0u32 }
+        let b_sc: u8 = t.pick(10).to_u8()
+        let b_neg: bool = t.pick(2) == 1
+        let b: Decimal = Decimal.from_parts(b_lo, b_hi, b_sc, b_neg)?
+
+        // Format <-> parse exact roundtrip (including canonical zero)
+        let fa: str = format(a)
+        let pa: Decimal = parse(fa)?
+        assert pa == a
+        assert cmp(a, a.normalize()) == Ordering.Equal
+
+        // Addition commutativity & exact subtraction inverse when in range
+        let sum_ab: Result<Decimal, Error> = try checked_add(a, b)
+        let sum_ba: Result<Decimal, Error> = try checked_add(b, a)
+        assert sum_ab == sum_ba
+        if sum_ab is .Ok(s) {
+            let back: Result<Decimal, Error> = try checked_sub(s, b)
+            if back is .Ok(recovered) {
+                assert cmp(recovered, a) == Ordering.Equal
+            }
+        }
+
+        // Multiplication commutativity & sign law
+        let mul_ab: Result<Decimal, Error> = try checked_mul(a, b)
+        let mul_ba: Result<Decimal, Error> = try checked_mul(b, a)
+        assert mul_ab == mul_ba
+
+        // Rounding monotonicity across all 6 modes on round_dp
+        let dp: u8 = t.pick(6).to_u8()
+        let r_fl: Decimal = round_dp(a, dp, RoundingMode.Floor)?
+        let r_ce: Decimal = round_dp(a, dp, RoundingMode.Ceil)?
+        let r_he: Decimal = round_dp(a, dp, RoundingMode.HalfEven)?
+        let r_hu: Decimal = round_dp(a, dp, RoundingMode.HalfUp)?
+        let r_hd: Decimal = round_dp(a, dp, RoundingMode.HalfDown)?
+        let r_tr: Decimal = round_dp(a, dp, RoundingMode.Truncate)?
+        assert cmp(r_fl, r_ce) != Ordering.Greater
+        assert cmp(r_fl, r_he) != Ordering.Greater && cmp(r_he, r_ce) != Ordering.Greater
+        assert cmp(r_fl, r_hu) != Ordering.Greater && cmp(r_hu, r_ce) != Ordering.Greater
+        assert cmp(r_fl, r_hd) != Ordering.Greater && cmp(r_hd, r_ce) != Ordering.Greater
+        assert cmp(r_fl, r_tr) != Ordering.Greater && cmp(r_tr, r_ce) != Ordering.Greater
+
+        // Remainder identity: |rem| < |b|, and a == trunc(a / b) * b + rem when trunc(a / b) fits
+        let rem: Decimal = checked_rem(a, b)?
+        assert cmp(rem.abs(), b.abs()) == Ordering.Less
+        let q_res: Result<Decimal, Error> = try checked_div(a, b, RoundingMode.Truncate)
+        if q_res is .Ok(q) {
+            let q_int: Decimal = round_dp(q, 0u8, RoundingMode.Truncate)?
+            let qb_res: Result<Decimal, Error> = try checked_mul(q_int, b)
+            if qb_res is .Ok(qb) {
+                let recons: Result<Decimal, Error> = try checked_add(qb, rem)
+                if recons is .Ok(lhs) {
+                    assert cmp(lhs, a) == Ordering.Equal
+                }
+            }
+        }
+    }
+
+    // 2. Non-trapping parser fuzz over arbitrary ASCII strings
+    for _ in 0..16 {
+        let len: u64 = t.pick(40)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+        for _ in 0..len {
+            let mode_pick: u64 = t.pick(3)
+            let byte_v: u8 = if mode_pick == 0 {
+                let pool: [u8; 16] = [
+                    '0', '1', '5', '9', '.', '+', '-', 'e',
+                    'E', ' ', '_', 'a', '0', '0', '9', '.',
+                ]
+                pool[t.pick(16)]
+            } else {
+                (t.pick(95) + 32).to_u8()
+            }
+            buf.push_byte(byte_v)
+        }
+        let s: str = buf.to_str() ?? ""
+        let parsed: Result<Decimal, Error> = try parse(s)
+        if parsed is .Ok(d) {
+            assert d.scale() <= MAX_SCALE
+            if d.is_zero() {
+                assert !d.negative
+            }
+            // Parsed value always roundtrips cleanly through format -> parse
+            assert parse(format(d))? == d
+        }
+    }
+}

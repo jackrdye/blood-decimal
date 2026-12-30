@@ -1,0 +1,199 @@
+namespace blood_decimal
+
+/// Maximum supported decimal scale (`0..=28` fractional digits).
+pub const MAX_SCALE: u8 = 28u8
+
+/// Typed recoverable errors for decimal construction, scaling, arithmetic, and parsing.
+@derive(Copy, Eq, Hash, Show)
+pub enum Error {
+    Overflow
+    DivisionByZero
+    InvalidScale
+    InvalidFormat
+}
+
+/// Exact decimal rounding modes matching standard financial and IEEE/Python conventions.
+@derive(Copy, Eq, Hash, Show)
+pub enum RoundingMode {
+    /// Round to nearest; exact midpoint ties round to the nearest even digit (Banker's rounding).
+    HalfEven
+    /// Round to nearest; exact midpoint ties round away from zero.
+    HalfUp
+    /// Round to nearest; exact midpoint ties round toward zero.
+    HalfDown
+    /// Round toward negative infinity (`-infinity`).
+    Floor
+    /// Round toward positive infinity (`+infinity`).
+    Ceil
+    /// Round toward zero (truncate dropped fractional digits).
+    Truncate
+}
+
+/// Exact 96-bit signed fixed-point base-10 decimal (`(-1)^negative * (hi * 2^64 + lo) / 10^scale`).
+///
+/// Canonical zero invariant: whenever `lo == 0 && hi == 0u32`, `negative` is always `false`.
+/// Structural equality (`==`) compares `(lo, hi, scale, negative)`; use `cmp(a, b)` for
+/// cross-scale numerical comparison (e.g. `1.0` vs `1.00`) or `normalize()` to strip trailing zeros.
+@derive(Copy, Eq, Hash)
+pub struct Decimal {
+    pub lo: u64
+    pub hi: u32
+    pub scale: u8
+    pub negative: bool
+}
+
+/// Canonical decimal zero (`0`).
+pub const ZERO: Decimal = Decimal { lo: 0, hi: 0u32, scale: 0u8, negative: false }
+
+/// Canonical decimal one (`1`).
+pub const ONE: Decimal = Decimal { lo: 1, hi: 0u32, scale: 0u8, negative: false }
+
+/// Canonical decimal negative one (`-1`).
+pub const NEG_ONE: Decimal = Decimal { lo: 1, hi: 0u32, scale: 0u8, negative: true }
+
+/// Maximum representable 96-bit decimal (`2^96 - 1 = 79_228_162_514_264_337_593_543_950_335`).
+pub const MAX: Decimal = Decimal { lo: std.u64.MAX, hi: std.u32.MAX, scale: 0u8, negative: false }
+
+/// Minimum representable 96-bit decimal (`-(2^96 - 1) = -79_228_162_514_264_337_593_543_950_335`).
+pub const MIN: Decimal = Decimal { lo: std.u64.MAX, hi: std.u32.MAX, scale: 0u8, negative: true }
+
+/// Constructs a `Decimal` from a signed 64-bit integer with `scale = 0`.
+/// Handles `std.i64.MIN` (`-9223372036854775808`) without signed overflow.
+pub fn Decimal.from_i64(v: i64) -> Decimal {
+    if v < 0 {
+        // Compute |v| safely for all negative i64 values including std.i64.MIN.
+        let mag: u64 = (-(v + 1)).to_u64() + 1
+        Decimal { lo: mag, hi: 0u32, scale: 0u8, negative: true }
+    } else {
+        Decimal { lo: v.to_u64(), hi: 0u32, scale: 0u8, negative: false }
+    }
+}
+
+/// Constructs a non-negative `Decimal` from an unsigned 64-bit integer with `scale = 0`.
+pub fn Decimal.from_u64(v: u64) -> Decimal {
+    Decimal { lo: v, hi: 0u32, scale: 0u8, negative: false }
+}
+
+/// Constructs a `Decimal` representing `v / 10^scale`.
+/// Fails with `Error.InvalidScale` if `scale > MAX_SCALE`.
+pub fn Decimal.from_i64_with_scale(v: i64, scale: u8) -> Decimal fails { Error } {
+    if scale > MAX_SCALE {
+        fail Error.InvalidScale
+    }
+    let base: Decimal = Decimal.from_i64(v)
+    Decimal { lo: base.lo, hi: base.hi, scale, negative: base.negative }
+}
+
+/// Constructs a validated `Decimal` from raw 96-bit parts, enforcing `scale <= MAX_SCALE`
+/// and normalizing negative zero (`lo == 0 && hi == 0u32 => negative = false`).
+pub fn Decimal.from_parts(lo: u64, hi: u32, scale: u8, negative: bool) -> Decimal fails { Error } {
+    if scale > MAX_SCALE {
+        fail Error.InvalidScale
+    }
+    let norm_neg: bool = if lo == 0 && hi == 0u32 { false } else { negative }
+    Decimal { lo, hi, scale, negative: norm_neg }
+}
+
+/// Returns `true` if `d` has zero magnitude (regardless of scale).
+pub fn Decimal.is_zero(d: Decimal) -> bool {
+    d.lo == 0 && d.hi == 0u32
+}
+
+/// Returns `true` if `d` is strictly less than zero.
+pub fn Decimal.is_negative(d: Decimal) -> bool {
+    d.negative && !d.is_zero()
+}
+
+/// Returns `true` if `d` is strictly greater than zero.
+pub fn Decimal.is_positive(d: Decimal) -> bool {
+    !d.negative && !d.is_zero()
+}
+
+/// Returns the decimal scale (`0..=28`).
+pub fn Decimal.scale(d: Decimal) -> u8 {
+    d.scale
+}
+
+/// Returns the absolute value `|d|`, preserving `scale`.
+pub fn Decimal.abs(d: Decimal) -> Decimal {
+    Decimal { lo: d.lo, hi: d.hi, scale: d.scale, negative: false }
+}
+
+/// Returns the arithmetic negation `-d`, preserving `scale` and canonical zero (`-0 == 0`).
+pub fn Decimal.neg(d: Decimal) -> Decimal {
+    if d.is_zero() {
+        Decimal { lo: 0, hi: 0u32, scale: d.scale, negative: false }
+    } else {
+        Decimal { lo: d.lo, hi: d.hi, scale: d.scale, negative: !d.negative }
+    }
+}
+
+/// Returns `ZERO` for zero, `ONE` for positive values, and `NEG_ONE` for negative values.
+pub fn Decimal.signum(d: Decimal) -> Decimal {
+    if d.is_zero() {
+        ZERO
+    } else if d.negative {
+        NEG_ONE
+    } else {
+        ONE
+    }
+}
+
+/// Strips trailing fractional zeros, reducing `scale` to its minimal canonical form.
+/// Normalizes any zero value (`0.000`, etc.) to `ZERO` (`scale = 0`, `negative = false`).
+pub fn Decimal.normalize(d: Decimal) -> Decimal {
+    if d.is_zero() {
+        return ZERO
+    }
+    let cur: U96 = U96 { lo: d.lo, hi: d.hi }
+    let s: u8 = d.scale
+    while s > 0u8 {
+        let (q, rem) = u96_div_u64_small(cur, 10)
+        if rem != 0 {
+            break
+        }
+        cur = q
+        s -= 1u8
+    }
+    Decimal { lo: cur.lo, hi: cur.hi, scale: s, negative: d.negative }
+}
+
+/// Rescales `d` to `target_scale` (`0..=28`), multiplying by `10^(target_scale - scale)`
+/// (failing with `Error.Overflow` if it exceeds 96 bits) or dividing by `10^(scale - target_scale)`
+/// with exact single rounding under `rounding`.
+pub fn Decimal.rescale(d: Decimal, target_scale: u8, rounding: RoundingMode) -> Decimal fails { Error } {
+    if target_scale > MAX_SCALE {
+        fail Error.InvalidScale
+    }
+    if d.is_zero() {
+        return Decimal { lo: 0, hi: 0u32, scale: target_scale, negative: false }
+    }
+    let mag: U96 = U96 { lo: d.lo, hi: d.hi }
+    if target_scale > d.scale {
+        let diff: u8 = target_scale - d.scale
+        let scaled: U96 = u96_mul_pow10_checked(mag, diff)?
+        Decimal { lo: scaled.lo, hi: scaled.hi, scale: target_scale, negative: d.negative }
+    } else if target_scale < d.scale {
+        let drop: u8 = d.scale - target_scale
+        let rounded: U96 = u96_div_pow10_round(mag, drop, d.negative, rounding)
+        let norm_neg: bool = if rounded.lo == 0 && rounded.hi == 0u32 { false } else { d.negative }
+        Decimal { lo: rounded.lo, hi: rounded.hi, scale: target_scale, negative: norm_neg }
+    } else {
+        d
+    }
+}
+
+/// Rounds `d` to at most `dp` decimal places (`0..=28`) under `mode`.
+/// If `d.scale <= dp`, returns `d` unchanged (use `Decimal.rescale` to pad trailing zeros).
+pub fn round_dp(d: Decimal, dp: u8, mode: RoundingMode) -> Decimal fails { Error } {
+    if dp > MAX_SCALE {
+        fail Error.InvalidScale
+    }
+    if d.scale <= dp {
+        if d.is_zero() {
+            return Decimal { lo: 0, hi: 0u32, scale: d.scale, negative: false }
+        }
+        return d
+    }
+    d.rescale(dp, mode)?
+}

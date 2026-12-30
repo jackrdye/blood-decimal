@@ -1,0 +1,56 @@
+namespace blood_decimal
+
+/// Benchmarks 100 parse + format roundtrips across typical financial prices,
+/// high-precision FX/crypto rates, negative amounts, and scientific notation.
+pub fn bench_parse_format_100(mut b: std.perf.Bencher) -> u64 {
+    let inputs: [str; 10] = [
+        "12345.67",
+        "-0.00004567",
+        "999999999999.99",
+        "1.085246000",
+        "-1234567890.12345678",
+        "0.00",
+        "1.5e-6",
+        "42000.50",
+        "-7922816251426433.7593543950",
+        "0.0000000000000000000000000001",
+    ]
+    let acc: u64 = 0
+    while b.step() {
+        let iter_sum: u64 = 0
+        for rep in 0..10 {
+            for i in 0..10 {
+                let d: Decimal = parse(inputs[i]) ?? ZERO
+                let s: str = format(d)
+                let bytes: [u8] = s
+                iter_sum = iter_sum.wrapping_add(bytes.len()).wrapping_add(d.lo & 0xFF).wrapping_add(rep)
+            }
+        }
+        acc = acc.wrapping_add(iter_sum)
+    }
+    acc.black_box()
+}
+
+/// Benchmarks 100 chained exact 96-bit decimal multiply + divide + round_dp(2, HalfEven)
+/// financial pricing operations (net price * tax/FX rate / split -> cents).
+pub fn bench_mul_div_100(mut b: std.perf.Bencher) -> u64 {
+    let rate: Decimal = parse("1.085246") ?? ONE
+    let divisor: Decimal = parse("3.0") ?? ONE
+    let base_price: Decimal = parse("1234.56") ?? ONE
+    let step_inc: Decimal = parse("13.79") ?? ONE
+
+    let acc: u64 = 0
+    while b.step() {
+        let price: Decimal = base_price
+        let iter_sum: u64 = 0
+        for _ in 0..100 {
+            let scaled: Decimal = checked_mul(price, rate) ?? ZERO
+            let quot: Decimal = checked_div(scaled, divisor, RoundingMode.HalfEven) ?? ZERO
+            let rounded: Decimal = round_dp(quot, 2u8, RoundingMode.HalfEven) ?? ZERO
+            iter_sum = iter_sum.wrapping_add(rounded.lo)
+            price = checked_add(price, step_inc) ?? base_price
+        }
+        acc = acc.wrapping_add(iter_sum)
+    }
+    acc.black_box()
+}
