@@ -87,13 +87,16 @@ priv fn max_u8(a: u8, b: u8) -> u8 {
     if a > b { a } else { b }
 }
 
-/// Multiplies `a` by `10^exp` (`exp <= 28`), failing with `Error.Overflow` if it exceeds 96 bits.
+/// Multiplies `a` by `10^exp`, failing with `Error.Overflow` if it exceeds 96 bits.
+/// Never passes `> 19` to `pow10_u64` (avoiding `u64` overflow traps for any `exp: u8`).
 priv fn u96_mul_pow10_checked(a: U96, exp: u8) -> U96 fails { Error } {
-    if exp <= 19u8 {
-        return u96_mul_u64_checked(a, pow10_u64(exp))?
+    let cur: U96 = a
+    let rem: u8 = exp
+    while rem > 19u8 {
+        cur = u96_mul_u64_checked(cur, 10_000_000_000_000_000_000u64)?
+        rem -= 19u8
     }
-    let mid: U96 = u96_mul_u64_checked(a, 10_000_000_000_000_000_000u64)?
-    u96_mul_u64_checked(mid, pow10_u64(exp - 19u8))?
+    u96_mul_u64_checked(cur, pow10_u64(rem))?
 }
 
 /// Divides `v` by a small `u64` divisor `d` (`1 <= d <= 1_000_000_000`), returning `(quot, rem)`.

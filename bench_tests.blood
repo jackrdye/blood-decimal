@@ -23,7 +23,7 @@ pub fn bench_parse_format_100(mut b: std.perf.Bencher) -> u64 {
                 let d: Decimal = parse(inputs[i]) ?? ZERO
                 let s: str = format(d)
                 let bytes: [u8] = s
-                iter_sum = iter_sum.wrapping_add(bytes.len()).wrapping_add(d.lo & 0xFF).wrapping_add(rep)
+                iter_sum = iter_sum.wrapping_add(bytes.len()).wrapping_add(rep)
             }
         }
         acc = acc.wrapping_add(iter_sum)
@@ -31,26 +31,27 @@ pub fn bench_parse_format_100(mut b: std.perf.Bencher) -> u64 {
     acc.black_box()
 }
 
-/// Benchmarks 100 chained exact 96-bit decimal multiply + divide + round_dp(2, HalfEven)
-/// financial pricing operations (net price * tax/FX rate / split -> cents).
+/// Benchmarks 100 chained exact 96-bit decimal multiply + divide (28 sig digits, HalfEven)
+/// + round_dp(2, HalfEven) + add pricing operations (net price * rate / split -> cents total).
 pub fn bench_mul_div_100(mut b: std.perf.Bencher) -> u64 {
     let rate: Decimal = parse("1.085246") ?? ONE
     let divisor: Decimal = parse("3.0") ?? ONE
-    let base_price: Decimal = parse("1234.56") ?? ONE
-    let step_inc: Decimal = parse("13.79") ?? ONE
+    let base_price: Decimal = parse("2250.56") ?? ONE
+    let step_inc: Decimal = parse("2.77") ?? ONE
+    let zero_cents: Decimal = parse("0.00") ?? ZERO
 
     let acc: u64 = 0
     while b.step() {
         let price: Decimal = base_price
-        let iter_sum: u64 = 0
+        let total: Decimal = zero_cents
         for _ in 0..100 {
             let scaled: Decimal = checked_mul(price, rate) ?? ZERO
             let quot: Decimal = checked_div(scaled, divisor, RoundingMode.HalfEven) ?? ZERO
             let rounded: Decimal = round_dp(quot, 2u8, RoundingMode.HalfEven) ?? ZERO
-            iter_sum = iter_sum.wrapping_add(rounded.lo)
+            total = checked_add(total, rounded) ?? zero_cents
             price = checked_add(price, step_inc) ?? base_price
         }
-        acc = acc.wrapping_add(iter_sum)
+        acc = acc.wrapping_add(total.lo)
     }
     acc.black_box()
 }

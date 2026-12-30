@@ -688,6 +688,143 @@ test "deep multi-limb boundaries: 192-bit borrows, 96-bit divisors, and single-r
     assert (try parse("8e28")) == .Err(Error.Overflow)
 }
 
+priv fn make_zero_padded(prefix: str, zeros: u64, suffix: str) -> str {
+    let pb: [u8] = prefix
+    let sb: [u8] = suffix
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pb.len() + zeros + sb.len())
+    for i in 0..pb.len() {
+        buf.push_byte(pb[i])
+    }
+    for _ in 0..zeros {
+        buf.push_byte('0')
+    }
+    for i in 0..sb.len() {
+        buf.push_byte(sb[i])
+    }
+    buf.to_str() ?? ""
+}
+
+test "parse regression: long trailing zeros, pow10 overflow guard, and extreme exponent boundaries" {
+    // 1. Long trailing fractional zeros must not corrupt net scale via independent clamping
+    let tenth_long: str = make_zero_padded("0.1", 10_000, "")
+    let p_tenth: Decimal = parse(tenth_long)?
+    assert cmp(p_tenth, parse("0.1")?) == Ordering.Equal
+    assert p_tenth.normalize() == parse("0.1")?
+    assert p_tenth.scale() == MAX_SCALE
+    assert format(p_tenth) == "0.1000000000000000000000000000"
+
+    let neg_tenth_long: str = make_zero_padded("-0.1", 10_000, "")
+    let p_neg_tenth: Decimal = parse(neg_tenth_long)?
+    assert cmp(p_neg_tenth, parse("-0.1")?) == Ordering.Equal
+    assert p_neg_tenth.normalize() == parse("-0.1")?
+
+    // 2. Large integer with 28 trailing fractional zeros must trim scale cleanly without pow10 trap
+    let p_100b: Decimal = parse("100000000000.0000000000000000000000000000")?
+    let expected_100b: Decimal = Decimal.from_u64(100_000_000_000)
+    assert cmp(p_100b, expected_100b) == Ordering.Equal
+    assert p_100b.normalize() == expected_100b
+    assert p_100b.scale() == 17u8
+    assert format(p_100b) == "100000000000.00000000000000000"
+    assert parse(format(p_100b))? == p_100b
+
+    // 3. Long fractional zeros representing exact zero
+    let zero_1000: str = make_zero_padded("0.", 1000, "")
+    let p_zero: Decimal = parse(zero_1000)?
+    assert p_zero.is_zero() && !p_zero.negative && p_zero.scale() == MAX_SCALE
+    assert cmp(p_zero, ZERO) == Ordering.Equal
+    assert p_zero.normalize() == ZERO
+
+    let neg_zero_1000: str = make_zero_padded("-0.", 1000, "")
+    let p_neg_zero: Decimal = parse(neg_zero_1000)?
+    assert p_neg_zero.is_zero() && !p_neg_zero.negative && p_neg_zero.scale() == MAX_SCALE
+
+    // 4. Extreme underflow / overflow and exact cancellation with large scientific exponents
+    let tiny_10k: str = make_zero_padded("0.", 10_000, "1")
+    assert (try parse(tiny_10k)) == .Err(Error.Overflow)
+
+    let exact_cancel_frac: str = make_zero_padded("0.", 10_000, "1e10000")
+    assert parse(exact_cancel_frac)? == parse("0.1")?
+
+    let exact_cancel_int: str = make_zero_padded("1", 10_000, "e-10000")
+    let p_one_cancel: Decimal = parse(exact_cancel_int)?
+    assert cmp(p_one_cancel, ONE) == Ordering.Equal
+    assert p_one_cancel.normalize() == ONE
+    assert p_one_cancel.scale() == MAX_SCALE
+
+    let huge_int_dot0: str = make_zero_padded("1", 10_000, ".0")
+    assert (try parse(huge_int_dot0)) == .Err(Error.Overflow)
+
+    // 5. Boundary shift widths around 10^27..10^30
+    assert parse("10000000000000000000000000000.0")? == parse("10000000000000000000000000000")?
+    let p_e27: Decimal = parse("1000000000000000000000000000.0000000000000000000000000000")?
+    assert p_e27.scale() == 1u8
+    assert p_e27.normalize() == parse("1000000000000000000000000000")?
+    let p_e30_cancel: Decimal = parse("1000000000000000000000000000000e-30")?
+    assert p_e30_cancel.normalize() == ONE && p_e30_cancel.scale() == MAX_SCALE
+    let p_frac_e1: Decimal = parse("0.100000000000000000000000000000e-1")?
+    assert p_frac_e1.normalize() == parse("0.01")? && p_frac_e1.scale() == MAX_SCALE
+}
+
+test "benchmark workload exact parity with Rust and Python reference checksums and intermediate digest" {
+    let inputs: [str; 10] = [
+        "12345.67",
+        "-0.00004567",
+        "999999999999.99",
+        "1.085246000",
+        "-1234567890.12345678",
+        "0.00",
+        "1.5e-6",
+        "42000.50",
+        "-7922816251426433.7593543950",
+        "0.0000000000000000000000000001",
+    ]
+    let expected_formats: [str; 10] = [
+        "12345.67",
+        "-0.00004567",
+        "999999999999.99",
+        "1.085246000",
+        "-1234567890.12345678",
+        "0.00",
+        "0.0000015",
+        "42000.50",
+        "-7922816251426433.7593543950",
+        "0.0000000000000000000000000001",
+    ]
+    let pf_sum: u64 = 0
+    for rep in 0..10 {
+        for i in 0..10 {
+            let d: Decimal = parse(inputs[i])?
+            let s: str = format(d)
+            assert s == expected_formats[i]
+            let b: [u8] = s
+            pf_sum = pf_sum.wrapping_add(b.len()).wrapping_add(rep)
+        }
+    }
+    assert pf_sum == 1890
+
+    let rate: Decimal = parse("1.085246")?
+    let divisor: Decimal = parse("3.0")?
+    let price: Decimal = parse("2250.56")?
+    let step_inc: Decimal = parse("2.77")?
+    let total: Decimal = parse("0.00")?
+    let fnv: u64 = 0xCBF2_9CE4_8422_2325u64
+    for _ in 0..100 {
+        let scaled: Decimal = checked_mul(price, rate)?
+        let quot: Decimal = checked_div(scaled, divisor, RoundingMode.HalfEven)?
+        let q_str: str = format(quot)
+        let qb: [u8] = q_str
+        for i in 0..qb.len() {
+            fnv = (fnv ^ qb[i].to_u64()).wrapping_mul(0x0100_0000_01B3u64)
+        }
+        let rounded: Decimal = round_dp(quot, 2u8, RoundingMode.HalfEven)?
+        total = checked_add(total, rounded)?
+        price = checked_add(price, step_inc)?
+    }
+    assert fnv == 0x272E_A58F_2BDC_FFA8u64
+    assert total.lo == 8_637_383 && total.hi == 0u32 && total.scale() == 2u8
+    assert format(total) == "86373.83"
+}
+
 // =============================================================================
 // 8. Seeded Property Fuzz Test (Invariants & Arbitrary ASCII Parser Fuzzing)
 // =============================================================================

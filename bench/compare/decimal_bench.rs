@@ -94,65 +94,62 @@ impl Decimal {
                 if !ch.is_ascii_digit() {
                     return Err("exp");
                 }
-                if exp_mag < 1_000_000 {
+                if exp_mag < 1_000_000_000_000_000 {
                     exp_mag = exp_mag * 10 + (ch - b'0') as i64;
                 }
                 pos += 1;
             }
             exp_val = if exp_neg { -exp_mag } else { exp_mag };
         }
+        let raw_scale = (frac_digits as i64) - exp_val;
         if first_nz == n {
-            let raw_scale = (frac_digits.min(1_000_000) as i64) - exp_val;
             let z_scale = raw_scale.clamp(0, MAX_SCALE as i64) as u8;
             return Ok(Decimal { mag: 0, scale: z_scale, negative: false });
         }
         let mant_end = if exp_pos != n { exp_pos } else { n };
-        let mut sig_digits = 0usize;
-        let mut trailing_zeros = 0usize;
-        for idx in first_nz..mant_end {
-            if b[idx] != b'.' {
-                if idx <= last_nz {
-                    sig_digits += 1;
-                } else {
-                    trailing_zeros += 1;
-                }
-            }
-        }
-        if sig_digits > 29 {
+        let min_scale_mant: i64 = if dot_pos == n {
+            -((mant_end - 1 - last_nz) as i64)
+        } else if last_nz < dot_pos {
+            -((dot_pos - 1 - last_nz) as i64)
+        } else {
+            (last_nz - dot_pos) as i64
+        };
+        let min_scale = min_scale_mant - exp_val;
+        if min_scale > MAX_SCALE as i64 || min_scale < -28 {
             return Err("overflow");
         }
         let mut mag: u128 = 0;
         for &ch in &b[first_nz..=last_nz] {
             if ch != b'.' {
                 mag = mag * 10 + (ch - b'0') as u128;
-            }
-        }
-        if mag > MAX_U96 {
-            return Err("overflow");
-        }
-        let raw_scale = (frac_digits.min(1_000_000) as i64) - exp_val;
-        let min_scale = raw_scale - (trailing_zeros.min(1_000_000) as i64);
-        if min_scale > MAX_SCALE as i64 || min_scale < -29 {
-            return Err("overflow");
-        }
-        let mut final_scale = raw_scale.clamp(0, MAX_SCALE as i64);
-        let mut shift = final_scale - min_scale;
-        while shift > 0 {
-            let factor = Self::pow10(shift as u8);
-            if let Some(scaled) = mag.checked_mul(factor) {
-                if scaled <= MAX_U96 {
-                    mag = scaled;
-                    break;
+                if mag > MAX_U96 {
+                    return Err("overflow");
                 }
             }
-            if final_scale > 0 && final_scale > min_scale {
-                final_scale -= 1;
-                shift -= 1;
-            } else {
-                return Err("overflow");
+        }
+        let mut cur_scale: u8 = if min_scale < 0 {
+            let factor = Self::pow10((-min_scale) as u8);
+            match mag.checked_mul(factor) {
+                Some(scaled) if scaled <= MAX_U96 => {
+                    mag = scaled;
+                    0
+                }
+                _ => return Err("overflow"),
+            }
+        } else {
+            min_scale as u8
+        };
+        let target_scale = raw_scale.clamp(0, MAX_SCALE as i64) as u8;
+        while cur_scale < target_scale {
+            match mag.checked_mul(10) {
+                Some(scaled) if scaled <= MAX_U96 => {
+                    mag = scaled;
+                    cur_scale += 1;
+                }
+                _ => break,
             }
         }
-        Ok(Decimal { mag, scale: final_scale as u8, negative })
+        Ok(Decimal { mag, scale: cur_scale, negative })
     }
 
     fn format_str(self) -> String {
@@ -299,27 +296,66 @@ impl Decimal {
     }
 }
 
+const INPUTS: [&str; 10] = [
+    "12345.67",
+    "-0.00004567",
+    "999999999999.99",
+    "1.085246000",
+    "-1234567890.12345678",
+    "0.00",
+    "1.5e-6",
+    "42000.50",
+    "-7922816251426433.7593543950",
+    "0.0000000000000000000000000001",
+];
+
+const EXPECTED_FORMATS: [&str; 10] = [
+    "12345.67",
+    "-0.00004567",
+    "999999999999.99",
+    "1.085246000",
+    "-1234567890.12345678",
+    "0.00",
+    "0.0000015",
+    "42000.50",
+    "-7922816251426433.7593543950",
+    "0.0000000000000000000000000001",
+];
+
+fn verify_parity() -> (u64, u64) {
+    for (raw, expected) in INPUTS.iter().zip(EXPECTED_FORMATS.iter()) {
+        let got = Decimal::parse(raw).unwrap().format_str();
+        assert_eq!(&got, expected, "format mismatch for {}", raw);
+    }
+    let rate = Decimal::parse("1.085246").unwrap();
+    let divisor = Decimal::parse("3.0").unwrap();
+    let mut price = Decimal::parse("2250.56").unwrap();
+    let step_inc = Decimal::parse("2.77").unwrap();
+    let mut total = Decimal::parse("0.00").unwrap();
+    let mut fnv: u64 = 0xCBF29CE484222325;
+    for _ in 0..100 {
+        let scaled = price.checked_mul(rate);
+        let quot = scaled.checked_div_half_even(divisor);
+        let q_str = quot.format_str();
+        for &b in q_str.as_bytes() {
+            fnv ^= b as u64;
+            fnv = fnv.wrapping_mul(0x100000001B3);
+        }
+        let rounded = quot.round_dp_half_even(2);
+        total = total.checked_add(rounded);
+        price = price.checked_add(step_inc);
+    }
+    (total.mag as u64, fnv)
+}
+
 fn run_parse_format_100() -> u64 {
-    let inputs = [
-        "12345.67",
-        "-0.00004567",
-        "999999999999.99",
-        "1.085246000",
-        "-1234567890.12345678",
-        "0.00",
-        "1.5e-6",
-        "42000.50",
-        "-7922816251426433.7593543950",
-        "0.0000000000000000000000000001",
-    ];
     let mut iter_sum: u64 = 0;
     for rep in 0u64..10 {
-        for &raw in &inputs {
+        for &raw in &INPUTS {
             let d = Decimal::parse(raw).unwrap_or(Decimal::ZERO);
             let s = d.format_str();
             iter_sum = iter_sum
                 .wrapping_add(s.len() as u64)
-                .wrapping_add((d.mag as u64) & 0xFF)
                 .wrapping_add(rep);
         }
     }
@@ -329,18 +365,19 @@ fn run_parse_format_100() -> u64 {
 fn run_mul_div_100() -> u64 {
     let rate = Decimal::parse("1.085246").unwrap();
     let divisor = Decimal::parse("3.0").unwrap();
-    let base_price = Decimal::parse("1234.56").unwrap();
-    let step_inc = Decimal::parse("13.79").unwrap();
+    let base_price = Decimal::parse("2250.56").unwrap();
+    let step_inc = Decimal::parse("2.77").unwrap();
+    let zero_cents = Decimal::parse("0.00").unwrap();
     let mut price = base_price;
-    let mut iter_sum: u64 = 0;
+    let mut total = zero_cents;
     for _ in 0..100 {
         let scaled = price.checked_mul(rate);
         let quot = scaled.checked_div_half_even(divisor);
         let rounded = quot.round_dp_half_even(2);
-        iter_sum = iter_sum.wrapping_add(rounded.mag as u64);
+        total = total.checked_add(rounded);
         price = price.checked_add(step_inc);
     }
-    iter_sum
+    total.mag as u64
 }
 
 fn bench<F: FnMut() -> u64>(name: &str, expected: u64, mut f: F) {
@@ -372,6 +409,10 @@ fn bench<F: FnMut() -> u64>(name: &str, expected: u64, mut f: F) {
 }
 
 fn main() {
-    bench("rust_parse_format_100", 10640, run_parse_format_100);
-    bench("rust_mul_div_100", 6935319, run_mul_div_100);
+    let (expected_cents, quot_fnv) = verify_parity();
+    assert_eq!(expected_cents, 8637383, "mul_div cents mismatch");
+    assert_eq!(quot_fnv, 0x272EA58F2BDCFFA8, "quot_fnv64 mismatch");
+    println!("parity_verified                      quot_fnv64=0x{:016x}  mul_div_cents={}", quot_fnv, expected_cents);
+    bench("rust_parse_format_100", 1890, run_parse_format_100);
+    bench("rust_mul_div_100", 8637383, run_mul_div_100);
 }

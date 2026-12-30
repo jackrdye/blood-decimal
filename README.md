@@ -11,10 +11,10 @@ The package declares **`caps: []`** in `package.blood`, uses **zero production `
 | Axis | Verified Status (`Blood 0.0.26 #26b18274`, `macos-arm64`) |
 | :--- | :--- |
 | **Capability Isolation** | `caps: []` · zero production host `needs {}` · zero floating-point operations |
-| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 12/12 VM & `-O3` native · `--guard=underflow` · `--asan` |
-| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (1,544 cases, 64 corpus, **1,021 edges** observed) |
-| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **91.70%** (221/241 viable killed, 20 equivalent survived, **0 unviable**, 0 timeouts) |
-| **Native `-O3` Speed** | `bench_parse_format_100`: **5.30 µs/iter** (~53 ns/roundtrip, **11.98x** faster than Python `Decimal`) · `bench_mul_div_100`: **9.10 µs/iter** (~91 ns/chained op, **1.53x** faster than Rust stdlib `u128` baseline, **4.50x** faster than Python `Decimal`) |
+| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 14/14 VM & `-O3` native · `--guard=underflow` · `--asan` |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (1,558 cases, 55 corpus, **1,129 edges** observed) |
+| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **91.74%** (222/242 viable killed, 20 equivalent survived, **0 unviable**, 0 timeouts) |
+| **Native `-O3` Speed** | `bench_parse_format_100`: **4.88 µs/iter** (~49 ns/roundtrip, **4.25x** faster than Python `Decimal`) · `bench_mul_div_100`: **10.32 µs/iter** (~103 ns/chained op, **1.45x** faster than Rust stdlib `u128` baseline, **2.51x** faster than Python `Decimal`) |
 
 ## Features (`v0.1.0`)
 
@@ -86,8 +86,8 @@ blood bench --samples 10 --min-ms 150
 
 | Benchmark | Blood `0.0.26` (`-O3`) | Rust `1.100.1` (`-O3`, stdlib `u128`) | Python `3.12.11` (`decimal.Decimal`) | Peak RSS (Blood) | Notes |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| `blood_decimal.bench_parse_format_100` | **5,297.8 ns/iter** *(p95 5,346.3 ns)* | **4,834.1 ns/iter** *(p95 4,891.9 ns)* | 63,485.2 ns/iter | 1.8 MiB | 100 parse + format roundtrips across prices, scientific notation & 96-bit boundaries (checksum `10640`) |
-| `blood_decimal.bench_mul_div_100` | **9,100.7 ns/iter** *(p95 9,260.3 ns)* | **13,941.4 ns/iter** *(p95 14,167.9 ns)* | 40,969.3 ns/iter | 1.7 MiB | 100 chained `mul` + `div(28 dp, HalfEven)` + `round_dp(2)` + `add` steps (checksum `6935319`) |
+| `blood_decimal.bench_parse_format_100` | **4,884.4 ns/iter** *(p95 5,002.8 ns)* | **4,415.1 ns/iter** *(p95 4,464.4 ns)* | 20,773.2 ns/iter | 1.8 MiB | 100 parse + format roundtrips across prices, scientific notation & 96-bit boundaries (checksum `1890`) |
+| `blood_decimal.bench_mul_div_100` | **10,317.0 ns/iter** *(p95 11,538.0 ns)* | **14,908.9 ns/iter** *(p95 15,159.6 ns)* | 25,893.3 ns/iter | 1.7 MiB | 100 chained `mul` + `div(28 sig digits, HalfEven)` + `round_dp(2)` + `add` steps (checksum `8637383`, intermediate `quot_fnv64=0x272ea58f2bdcffa8`) |
 
 See [bench/compare/README.md](bench/compare/README.md) for methodology, reproducibility instructions, and full caveats (including why the zero-dependency Rust `u128` baseline incurs software `__udivti3` division overhead compared to `blood_decimal`'s 64-bit limb fast paths).
 

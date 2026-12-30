@@ -10,18 +10,16 @@ priv fn clamp_scale_i64(v: i64) -> u8 {
     }
 }
 
-priv fn clamp_count_i64(v: u64) -> i64 {
-    if v > 1_000_000 { 1_000_000 } else { v.to_i64() }
-}
-
 /// Strict base-10 decimal parser supporting optional leading `+`/`-`, optional decimal point,
 /// and optional scientific notation (`e`/`E` with signed integer exponent).
 ///
 /// - Rejects empty strings, whitespace, underscores, `NaN`, `inf`, multiple dots/exponents,
 ///   missing digits, and trailing garbage with `Error.InvalidFormat`.
-/// - Protects against exponent DoS (e.g. `1e999999999` or `1e-999999999`) by clamping exponent
+/// - Protects against exponent DoS (e.g. `1e999999999` or `1e-999999999`) by saturating exponent
 ///   accumulation in O(len(s)) time and failing with `Error.Overflow` when non-zero values
 ///   exceed 96-bit range or `MAX_SCALE` precision.
+/// - Tracks exact net scale from significant-digit positions without independent clamping,
+///   preserving trailing fractional zeros up to `MAX_SCALE` and 96-bit capacity without trapping.
 /// - Normalizes `-0` and `-0.00` to non-negative zero while preserving scale (`0..=28`).
 pub fn parse(s: str) -> Decimal fails { Error } {
     let bytes: [u8] = s
@@ -103,7 +101,7 @@ pub fn parse(s: str) -> Decimal fails { Error } {
             if ch < '0' || ch > '9' {
                 fail Error.InvalidFormat
             }
-            if exp_mag < 1_000_000 {
+            if exp_mag < 1_000_000_000_000_000 {
                 exp_mag = exp_mag * 10 + (ch - '0').to_i64()
             }
             pos += 1
@@ -111,56 +109,63 @@ pub fn parse(s: str) -> Decimal fails { Error } {
         exp_val = if exp_neg { -exp_mag } else { exp_mag }
     }
 
-    let raw_scale: i64 = clamp_count_i64(frac_digits) - exp_val
+    let raw_scale: i64 = frac_digits.to_i64() - exp_val
 
     // Handle exact zero values (normalize sign to false, preserve scale clamped to 0..=28).
     if first_nz_idx == n {
         return Decimal { lo: 0, hi: 0u32, scale: clamp_scale_i64(raw_scale), negative: false }
     }
 
-    // Count trailing zeros after last_nz_idx and accumulate significant digits into U96.
+    // Compute exact minimal scale directly from last non-zero digit position relative to '.'.
     let mant_end: u64 = if exp_pos != n { exp_pos } else { n }
-    let trailing_zeros: u64 = 0
-    let mag: U96 = U96_ZERO
-    let idx: u64 = first_nz_idx
-    while idx < mant_end {
-        let ch: u8 = bytes[idx]
-        if ch != '.' {
-            if idx <= last_nz_idx {
-                let d: u64 = (ch - '0').to_u64()
-                let m10: U96 = u96_mul_u64_checked(mag, 10)?
-                mag = u96_add_checked(m10, U96 { lo: d, hi: 0u32 })?
-            } else {
-                trailing_zeros += 1
-            }
-        }
-        idx += 1
+    let min_scale_mant: i64 = if dot_pos == n {
+        -((mant_end - 1 - last_nz_idx).to_i64())
+    } else if last_nz_idx < dot_pos {
+        -((dot_pos - 1 - last_nz_idx).to_i64())
+    } else {
+        (last_nz_idx - dot_pos).to_i64()
     }
 
-    let min_scale: i64 = raw_scale - clamp_count_i64(trailing_zeros)
+    let min_scale: i64 = min_scale_mant - exp_val
     // Cannot represent non-zero digits below 10^-28 or above 10^28 without overflow/precision loss.
     if min_scale > MAX_SCALE.to_i64() || min_scale < -28 {
         fail Error.Overflow
     }
 
-    // Preserve trailing zeros from input when within 0..=28 and 96-bit range.
-    let final_scale: i64 = clamp_scale_i64(raw_scale).to_i64()
-    let shift_needed: i64 = final_scale - min_scale
-    while shift_needed > 0 {
-        let try_mul: Result<U96, Error> = try u96_mul_pow10_checked(mag, shift_needed.to_u8())
-        if try_mul is .Ok(scaled) {
-            mag = scaled
-            break
+    // Accumulate significant digits [first_nz_idx..=last_nz_idx] into U96.
+    let mag: U96 = U96_ZERO
+    let idx: u64 = first_nz_idx
+    while idx <= last_nz_idx {
+        let ch: u8 = bytes[idx]
+        if ch != '.' {
+            let d: u64 = (ch - '0').to_u64()
+            let m10: U96 = u96_mul_u64_checked(mag, 10)?
+            mag = u96_add_checked(m10, U96 { lo: d, hi: 0u32 })?
         }
-        if final_scale > 0 {
-            final_scale -= 1
-            shift_needed -= 1
+        idx += 1
+    }
+
+    // Phase 1: apply mandatory integer trailing zeros (when min_scale < 0, guaranteed in -28..=-1).
+    let cur_scale: u8 = if min_scale < 0 {
+        mag = u96_mul_pow10_checked(mag, (-min_scale).to_u8())?
+        0u8
+    } else {
+        min_scale.to_u8()
+    }
+
+    // Phase 2: preserve trailing fractional zeros up to target_scale (0..=28) while within 96 bits.
+    let target_scale: u8 = clamp_scale_i64(raw_scale)
+    while cur_scale < target_scale {
+        let step: Result<U96, Error> = try u96_mul_u64_checked(mag, 10)
+        if step is .Ok(scaled) {
+            mag = scaled
+            cur_scale += 1u8
         } else {
-            fail Error.Overflow
+            break
         }
     }
 
-    Decimal { lo: mag.lo, hi: mag.hi, scale: final_scale.to_u8(), negative }
+    Decimal { lo: mag.lo, hi: mag.hi, scale: cur_scale, negative }
 }
 
 /// Formats `d` into an exact canonical base-10 string (with leading `-` when negative,
