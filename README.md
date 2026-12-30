@@ -1,10 +1,31 @@
-# `blood-decimal`
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg" />
+    <img src="assets/banner-dark.svg" alt="blood-decimal — Exact 96-bit signed fixed-point Decimal arithmetic (6 rounding modes, zero floats)" width="100%" />
+  </picture>
+</div>
 
-**A pure, deterministic, zero-capability (`caps: []`), zero-float 96-bit signed fixed-point Decimal library for [Blood](https://github.com/anomalyco/blood) — Blood's counterpart to `rust_decimal`.**
+<p align="center">
+  <strong>Exact 96-bit signed fixed-point Decimal arithmetic (6 rounding modes, zero floats).</strong>
+</p>
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.28`). Provides exact 96-bit signed base-10 fixed-point arithmetic, strict parsing/formatting, and 6-mode single-rounding semantics; do **not** deploy into regulated or high-value production financial systems without an independent audit.
+<p align="center">
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.26-dc2626?style=flat-square" alt="Blood 0.0.26" /></a>
+  <img src="https://img.shields.io/badge/caps-none%20%5B%5D-dc2626?style=flat-square" alt="caps: []" />
+  <a href="https://github.com/jackrdye/blood-mutants"><img src="https://img.shields.io/badge/mutants-91.74%25-238636?style=flat-square" alt="Mutation kill rate 91.74%" /></a>
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-1f6feb?style=flat-square" alt="MIT OR Apache-2.0" /></a>
+</p>
 
-Declares **`caps: []`** in `package.blood`, uses **zero production `needs { ... }` host services**, and performs **zero IEEE-754 floating-point operations**.
+<p align="center">
+  <a href="#worked-demo-exact-rounding--minor-units-conversion-on-12345">Demo</a> ·
+  <a href="#install">Quickstart</a> ·
+  <a href="#verification--performance-scorecard">Scorecard</a> ·
+  <a href="https://github.com/jackrdye?tab=repositories">All Blood Tools</a>
+</p>
+
+> [!WARNING]
+> **Pre-alpha / unaudited.** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production real-money funds — use synthetic data only.
 
 ## Worked Demo: Exact Rounding & Minor-Units Conversion on `12.345`
 
