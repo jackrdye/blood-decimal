@@ -2,7 +2,7 @@
 
 **A pure, deterministic, zero-capability (`caps: []`), zero-float 96-bit signed fixed-point Decimal library for [Blood](https://github.com/anomalyco/blood) — Blood's counterpart to `rust_decimal`.**
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Provides exact 96-bit signed base-10 fixed-point arithmetic, strict parsing/formatting, and 6-mode single-rounding semantics; do **not** deploy into regulated or high-value production financial systems without an independent audit.
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.28`). Provides exact 96-bit signed base-10 fixed-point arithmetic, strict parsing/formatting, and 6-mode single-rounding semantics; do **not** deploy into regulated or high-value production financial systems without an independent audit.
 
 Declares **`caps: []`** in `package.blood`, uses **zero production `needs { ... }` host services**, and performs **zero IEEE-754 floating-point operations**.
 
@@ -57,7 +57,7 @@ pub fn calculate_invoice_cents(
 
 ## Verification & Performance Scorecard
 
-| Axis | Verified Status (`Blood 0.0.26 #26b18274`, `macos-arm64`) |
+| Axis | Verified Status (`Blood 0.0.28 #43475fb3` check/lint/test; fuzz/mutants/benches `0.0.26`, `macos-arm64`) |
 | :--- | :--- |
 | **Capability Isolation** | `caps: []` · zero production host `needs {}` · zero floating-point operations |
 | **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 14/14 VM & `-O3` native · `--guard=underflow` · `--asan` |
