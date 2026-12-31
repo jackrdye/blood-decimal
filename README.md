@@ -48,6 +48,25 @@ Every rounding mode uses single-step exact multi-limb integer rounding (matching
 blood pkg add github:jackrdye/blood-decimal@v0.1.0 --name blood_decimal
 ```
 
+Or pin directly in `package.blood` with zero ambient capabilities:
+
+```blood
+deps: [
+    Dep {
+        name: "blood_decimal"
+        source: .Git {
+            url: "https://github.com/jackrdye/blood-decimal"
+            tag: "v0.1.0"
+        }
+        caps: []
+    }
+]
+```
+
+```sh
+blood pkg lock && blood map blood_decimal
+```
+
 ## Quick Example
 
 ```blood
@@ -131,7 +150,7 @@ See [bench/compare/README.md](bench/compare/README.md) for methodology, reproduc
 
 ## Contributing & Security
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+See [AGENTS.md](AGENTS.md) (for coding agents & fast repo orientation), [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md).
 
 ## License
 
